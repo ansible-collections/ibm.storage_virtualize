@@ -1019,6 +1019,81 @@ class TestIBMSVChostcluster(unittest.TestCase):
                 hostcluster.apply()
             self.assertFalse(exc.value.args[0]['changed'])
 
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_delete_hostcluster_list_response(self, svc_authorize_mock, svc_obj_info_mock, svc_run_command_mock):
+        '''Test deleting a hostcluster when lshostcluster returns a list (e.g. code level 8.4.x)'''
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'testcluster',
+            'state': 'absent',
+            'removeallhosts': True,
+        }):
+            svc_obj_info_mock.return_value = [
+                {},
+                {
+                    "id": "2",
+                    "name": "testcluster",
+                    "status": "offline",
+                    "host_count": "1",
+                    "mapping_count": "1",
+                    "port_count": "1",
+                    "protocol": "scsi",
+                    "owner_id": "",
+                    "owner_name": ""
+                }
+            ]
+            hostcluster = IBMSVChostcluster()
+            with pytest.raises(AnsibleExitJson) as exc:
+                hostcluster.apply()
+            self.assertTrue(exc.value.args[0]['changed'])
+            svc_run_command_mock.assert_called_once_with(
+                'rmhostcluster',
+                {'force': True, 'removeallhosts': True},
+                ['testcluster']
+            )
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_hostcluster_list_response_idempotency(self, svc_authorize_mock, svc_obj_info_mock):
+        '''Test present state is idempotent when lshostcluster returns a list (e.g. code level 8.4.x)'''
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'testcluster',
+            'state': 'present',
+            'ownershipgroup': 'group0',
+        }):
+            svc_obj_info_mock.return_value = [
+                {},
+                {
+                    "id": "2",
+                    "name": "testcluster",
+                    "status": "offline",
+                    "host_count": "1",
+                    "mapping_count": "1",
+                    "port_count": "1",
+                    "protocol": "scsi",
+                    "owner_id": "0",
+                    "owner_name": "group0"
+                }
+            ]
+            hostcluster = IBMSVChostcluster()
+            with pytest.raises(AnsibleExitJson) as exc:
+                hostcluster.apply()
+            self.assertFalse(exc.value.args[0]['changed'])
+
 
 if __name__ == '__main__':
     unittest.main()

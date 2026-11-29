@@ -1,0 +1,2 @@
+bugfixes:
+  - ibm_svc_hostcluster - Fixed ``'list' object has no attribute 'get'`` error when the system returns host cluster details as a list (for example, code level 8.4.x) (https://github.com/ansible-collections/ibm.storage_virtualize/issues/91).
