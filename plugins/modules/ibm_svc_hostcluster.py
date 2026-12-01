@@ -267,7 +267,16 @@ class IBMSVChostcluster(object):
                 self.module.fail_json(msg='Parameters [{0}] not supported while deleting a hostcluster'.format(', '.join(fields)))
 
     def get_existing_hostcluster(self):
-        return self.restapi.svc_obj_info(cmd='lshostcluster', cmdopts=None, cmdargs=[self.name]) or {}
+        data = self.restapi.svc_obj_info(cmd='lshostcluster', cmdopts=None, cmdargs=[self.name])
+        # Some code levels (e.g. 8.4.x) return the detailed view as a list
+        # of dicts, such as [{}, {...}], instead of a single dict.
+        if isinstance(data, list):
+            merged_result = {}
+            for d in data:
+                if isinstance(d, dict):
+                    merged_result.update(d)
+            return merged_result
+        return data or {}
 
     def get_existing_partition(self, partition_name):
         return self.restapi.svc_obj_info(cmd='lspartition', cmdopts=None, cmdargs=[partition_name]) or {}
