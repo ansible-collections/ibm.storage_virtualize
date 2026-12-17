@@ -1,0 +1,166 @@
+---
+# Disconnect the migration SOURCE system's NVMe-TCP controllers on ESXi hosts.
+- name: Load source host data from file on Localhost
+  hosts: localhost
+  gather_facts: false
+  tasks:
+
+    - name: Read data provided by host_identification.yml playbook from file.
+      ansible.builtin.slurp:
+        src: "{{ file_name }}/matched_hosts_source.json"
+      register: vmd_host_matched_list
+
+    - name: Parse Output to read content.
+      ansible.builtin.set_fact:
+        host_matched_list_processed: "{{ vmd_host_matched_list['content'] | b64decode | from_json }}"
+
+    - name: Filter matched hosts for NVMe-TCP
+      ansible.builtin.set_fact:
+        nvme_tcp_hosts: "{{ host_matched_list_processed | selectattr('connection', 'equalto', 'nvme_tcp') | list }}"
+
+    - name: Build NVMe-TCP host list and mapping between inventory_hostname and source target IPs
+      ansible.builtin.set_fact:
+        nvme_tcp_host_list: "{{ nvme_tcp_hosts | map(attribute='inventory_hostname') | unique | list }}"
+        inv_nvme_tcp_ip_map: "{{ dict(nvme_tcp_hosts | map(attribute='inventory_hostname') | zip(nvme_tcp_hosts | map(attribute='nvme_tcp_ips'))) }}"
+
+        # ===============================
+        # nvme_tcp_host_list / inv_nvme_tcp_ip_map
+        # ===============================
+        #
+        # nvme_tcp_host_list: ["esxi1"]
+        #
+        # inv_nvme_tcp_ip_map:
+        # {
+        #   "esxi1": ["192.168.27.x", "192.168.27.x"]
+        # }
+
+- name: Disconnect source NVMe-TCP controllers on ESXi hosts
+  hosts: "{{ hostvars['localhost'].nvme_tcp_host_list | default([]) }}"
+  serial: 1
+  tasks:
+
+    - name: Set_fact for source NVMe-TCP target IPs
+      ansible.builtin.set_fact:
+        nvme_tcp_source_ips: "{{ hostvars['localhost'].inv_nvme_tcp_ip_map[inventory_hostname] | map('lower') | list }}"
+
+        # ===============================
+        # nvme_tcp_source_ips
+        # ===============================
+        #
+        # nvme_tcp_source_ips: ["192.168.27.121", "192.168.27.122"]
+
+    - name: Gather facts for all hosts
+      ansible.builtin.setup:
+      register: system_info
+
+    # ESXi tasks
+    - name: ESXi NVMe-TCP disconnect
+      when: system_info.ansible_facts.ansible_system == "VMkernel"
+      block:
+
+        - name: List NVMe controllers
+          ansible.builtin.shell: |
+            esxcli nvme controller list
+          register: nvme_controllers
+          changed_when: false
+          failed_when: false
+
+          # ===============================
+          # nvme_controllers.stdout
+          # ===============================
+          #
+          # Name                                                                        Controller Number  ...  Is Online  ...
+          # --------------------------------------------------------------------------  -----------------  ...  ---------  ...
+          # nqn.1986-03.com.ibm:nvme:2145.00000204A6806B34#vmhba68#192.168.27.122:4420              22296  ...      false  ...
+          # nqn.1986-03.com.ibm:nvme:2145.00000204A6806B34#vmhba68#192.168.27.121:4420              22295  ...      false  ...
+          # nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76#vmhba68#192.168.27.123:4420              24361  ...       true  ...
+
+        - name: Select NVMe-TCP controllers connected to the source system
+          ansible.builtin.set_fact:
+            nvme_tcp_source_ctrls_all: >-
+              {%- set result = [] -%}
+              {%- for line in nvme_controllers.stdout_lines[2:] -%}
+                {%- set f = line.split() -%}
+                {%- if f | length > 5 and f[3] == 'TCP' -%}
+                  {%- set target_ip = f[0].split('#')[-1] | lower | regex_replace(':[0-9]+$', '') -%}
+                  {%- if target_ip in nvme_tcp_source_ips -%}
+                    {%- set _ = result.append({'name': f[0], 'controller': f[1], 'adapter': f[2], 'online': f[4] | lower == 'true'}) -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ result }}
+
+        # Disconnect only controllers that are source paths AND offline.
+        - name: Split source NVMe-TCP controllers into offline and still online
+          ansible.builtin.set_fact:
+            nvme_tcp_source_ctrls: "{{ nvme_tcp_source_ctrls_all | rejectattr('online') | list }}"
+            nvme_tcp_source_ctrls_online: "{{ nvme_tcp_source_ctrls_all | selectattr('online') | list }}"
+
+          # ===============================
+          # nvme_tcp_source_ctrls (sample output)
+          # ===============================
+          #
+          # Only controllers whose target IP is in nvme_tcp_source_ips and Is Online is false are kept.
+          #
+          # [
+          #   {
+          #     "adapter":    "vmhba68",
+          #     "controller": "22296",
+          #     "name":       "nqn.1986-03.com.ibm:nvme:2145.00000204A4706B34#vmhba68#192.168.27.x:4420",
+          #     "online":     false
+          #   },
+          #   {
+          #     "adapter":    "vmhba68",
+          #     "controller": "22295",
+          #     "name":       "nqn.1986-03.com.ibm:nvme:2145.00000204A680A6B34#vmhba68#192.168.27.x:4420",
+          #     "online":     false
+          #   }
+          # ]
+
+        - name: Display source NVMe-TCP controllers to disconnect
+          ansible.builtin.debug:
+            msg:
+              - "Source target IPs: {{ nvme_tcp_source_ips }}"
+              - "Controllers to disconnect (source and offline): {{ nvme_tcp_source_ctrls | map(attribute='name') | list }}"
+              - "Source controllers still online (will not be disconnected): {{ nvme_tcp_source_ctrls_online | map(attribute='name') | list }}"
+
+        # Runs once per selected controller
+        - name: Disconnect source NVMe-TCP controllers
+          ansible.builtin.shell: |
+            esxcli nvme fabrics disconnect -a {{ item.adapter }} -n {{ item.controller }}
+          register: nvme_tcp_disconnect_result
+          changed_when: nvme_tcp_disconnect_result.rc == 0
+          failed_when: false
+          loop: "{{ nvme_tcp_source_ctrls }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Verify source NVMe-TCP controllers are disconnected
+          ansible.builtin.shell: |
+            esxcli nvme controller list
+          register: nvme_controllers_after
+          changed_when: false
+          failed_when: false
+          when: nvme_tcp_source_ctrls | length > 0
+
+        - name: Warn about source NVMe-TCP controllers still connected
+          ansible.builtin.debug:
+            msg: "WARNING: still connected: {{ remaining }}"
+          vars:
+            remaining: "{{ nvme_tcp_source_ctrls | map(attribute='name') | select('in', nvme_controllers_after.stdout) | list }}"
+          when:
+            - nvme_tcp_source_ctrls | length > 0
+            - remaining | length > 0
+
+        - name: Warn about source NVMe-TCP controllers still online which were not disconnected
+          ansible.builtin.debug:
+            msg: "WARNING: source NVMe-TCP controllers are still online on {{ inventory_hostname }}, so they were not disconnected."
+          when: nvme_tcp_source_ctrls_online | length > 0
+
+    - name: Other OS tasks
+      when: system_info.ansible_facts.ansible_system == "Other OS"
+      block:
+        - name: Define task
+          ansible.builtin.debug:
+            msg: Write your code block here
+          # Please add OS specific tasks to disconnect NVMe-TCP controllers, refer to the ESXi block above

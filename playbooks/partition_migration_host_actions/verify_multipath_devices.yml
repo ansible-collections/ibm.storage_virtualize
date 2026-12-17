@@ -74,14 +74,14 @@
 
       # Output from task 'Run CLI multipath -ll -v 3'
       # "Apr 23 19:58:05 | sda: tgt_node_name = ",
-      # "Apr 23 19:58:05 | sdc: tgt_node_name = 0x50050768100030d7",
-      # "Apr 23 19:58:05 | sdb: tgt_node_name = 0x50050768100030d5"
+      # "Apr 23 19:58:05 | sdc: tgt_node_name = 0x50050768100041d7",
+      # "Apr 23 19:58:05 | sdb: tgt_node_name = 0x50050768100041d5"
 
       # convert output from task: Run CLI multipath -ll -v 3 as below from task: Extract WWNN mapping from multipath_v3_output
       # "wwnn_map": {
       #       "sda": "",
-      #       "sdb": "0x50050768100030d5",
-      #       "sdc": "0x50050768100030d7"
+      #       "sdb": "0x50050768100041d5",
+      #       "sdc": "0x50050768100041d7"
       #   }
 
       # in task: Iterate over multipath lines, task is iterating over each line on output from task: Clean multipath_lines
@@ -119,10 +119,10 @@
       #   {
       #     "(36005076810da8186b800000000000000)": {
       #         "active": {
-      #             "0x50050768100030d5": [
+      #             "0x50050768100041d5": [
       #                 "sdb"
       #             ],
-      #             "0x50050768100030d7": [
+      #             "0x50050768100041d7": [
       #                 "sdc"
       #             ]
       #         },
@@ -364,13 +364,585 @@
             updated_list: "{{ updated_list | combine({'active_paths_on_tgt': active_paths_on_tgt, 'non_compliant_devices': non_compliant_devices}) }}"
 
 
-    # - name: Other OS task
-    #   block:
-    #     - name: Other OS
-    #       debug:
-    #         msg: Write your code block here
-    #     # Please add OS specific tasks to rescan multipath, refer to following blocks
-    #   when: system_info.ansible_facts.ansible_system == "Other OS"
+    # AIX multipath verification
+    - name: AIX tasks
+      when: system_info.ansible_facts.ansible_system == "AIX"
+      block:
+
+        # Gather MPIO paths for FC
+        - name: Gather MPIO path information for all AIX disks.
+          ibm.power_aix.mpio:
+          register: aix_mpio_output
+
+        # Use MPIO paths for FC connections
+        - name: Use MPIO paths from module for AIX.
+          ansible.builtin.set_fact:
+            aix_mpio_paths: "{{ aix_mpio_output.mpio_facts.paths }}"
+          when: connection_type != "iscsi"
+
+        # Gather MPIO paths for iSCSI using lsmpio
+        - name: Gather MPIO paths using lsmpio for AIX iSCSI.
+          ansible.builtin.command: lsmpio
+          register: aix_lsmpio_output
+          changed_when: false
+          when: connection_type == "iscsi"
+
+        # Parse lsmpio output for iSCSI
+        - name: Parse lsmpio output for AIX iSCSI.
+          ansible.builtin.set_fact:
+            aix_mpio_paths: >-
+              {%- set paths = {} -%}
+              {%- for line in aix_lsmpio_output.stdout_lines -%}
+                {%- set f = line.split() -%}
+                {%- if f | length == 6 and f[1] is match('^[0-9]+$') -%}
+                  {%- set _ = paths.setdefault(f[0], {}).setdefault(f[4], {}).update({
+                    f[5]: {'path_id': f[1] | int, 'path_status': f[3], 'status': f[2]}
+                  }) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ paths }}
+          when: connection_type == "iscsi"
+
+        # Extract disk list
+        - name: Set fact for AIX disks list from MPIO facts.
+          ansible.builtin.set_fact:
+            aix_disks: "{{ aix_mpio_paths.keys() | list }}"
+
+        # Read unique_id (UUID) attribute from ODM for each disk
+        - name: Extract unique_id (UUID) for each AIX disk.
+          ansible.builtin.command: "lsattr -El {{ item }} -a unique_id -F value"
+          register: aix_lsattr_results
+          loop: "{{ aix_disks }}"
+          changed_when: false
+          failed_when: false
+
+        # Build disk name to UUID mapping
+        - name: Build disk UUID mapping.
+          ansible.builtin.set_fact:
+            aix_disk_uuid_map: >-
+              {%- set uids = {} -%}
+              {%- for result in aix_lsattr_results.results -%}
+                {%- set disk = result.item -%}
+                {%- set raw_uid = result.stdout | trim -%}
+                {%- if raw_uid -%}
+                  {%- set _ = uids.update({disk: '(' ~ raw_uid ~ ')'}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ uids }}
+          when: aix_disks | length > 0
+
+        # Initialize multipath data dictionary
+        - name: Initialize multipath data for AIX.
+          ansible.builtin.set_fact:
+            multipath_data: {}
+
+        # Collect target port WWPNs
+        - name: Build set of all known target port WWPNs.
+          ansible.builtin.set_fact:
+            target_wwpns: >-
+              {%- set wwpns = [] -%}
+              {%- for nid, tgt in targetports_output_tgt.items() -%}
+                {%- for wwpn in tgt.get('wwpns', []) -%}
+                  {%- set _ = wwpns.append(wwpn | lower) -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ wwpns }}
+
+        # Collect target node iSCSI names
+        - name: Build set of all known target node iSCSI names.
+          ansible.builtin.set_fact:
+            target_iqns: >-
+              {%- set iqns = [] -%}
+              {%- for nid, tgt in targetports_output_tgt.items() -%}
+                {%- if tgt.get('iscsi_name') -%}
+                  {%- set _ = iqns.append(tgt.iscsi_name | lower) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ iqns }}
+
+        # Filter MPIO paths to target storage only
+        - name: Parse AIX MPIO paths into flat list (target paths only).
+          ansible.builtin.set_fact:
+            parsed_multipath_aix: >-
+              {%- set entries = [] -%}
+              {%- set known_targets = target_iqns if connection_type == 'iscsi' else target_wwpns -%}
+              {%- for disk, parents in aix_mpio_paths.items() -%}
+                {%- for parent, connections in parents.items() -%}
+                  {%- for conn, path_info in connections.items() -%}
+                    {%- set target_id = conn.split(',')[0] | lower -%}
+                    {%- if target_id in known_targets -%}
+                      {%- set path_status = path_info.get('status', '') | lower -%}
+                      {%- set status = 'active' if path_status == 'enabled' else 'inactive' -%}
+                      {%- set wwid = aix_disk_uuid_map.get(disk, '(' ~ disk ~ ')') -%}
+                      {%- set _ = entries.append({
+                        'disk': disk,
+                        'parent': parent,
+                        'conn': conn,
+                        'status': status,
+                        'target_id': target_id,
+                        'wwid': wwid
+                      }) -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ entries }}
+
+        # Build multipath dictionary keyed by device UUID
+        - name: Build multipath dictionary for AIX
+          ansible.builtin.set_fact:
+            multipath_data: >-
+              {{
+                multipath_data | combine({
+                  item.wwid: multipath_data.get(item.wwid, {'dm': item.disk, 'active': {}, 'inactive': {}})
+                })
+              }}
+          loop: "{{ parsed_multipath_aix }}"
+          when: item.wwid != ""
+
+        # Map active and inactive paths to target ports
+        - name: Assign AIX devices to target WWPN / iSCSI name map
+          ansible.builtin.set_fact:
+            multipath_data: >-
+              {{
+                multipath_data | combine({
+                  item.wwid: multipath_data[item.wwid] | combine({
+                    item.status: multipath_data[item.wwid][item.status] | combine({
+                      item.target_id: multipath_data[item.wwid][item.status].get(item.target_id, []) + [item.disk]
+                    })
+                  }, recursive=True)
+                }, recursive=True)
+              }}
+          loop: "{{ parsed_multipath_aix }}"
+          when: item.wwid != ""
+
+        - name: Convert to final_out format
+          ansible.builtin.set_fact:
+            final_out: "{{ multipath_data }}"
+
+        # Initialize result variables
+        - name: Initialize result dictionary
+          ansible.builtin.set_fact:
+            active_paths_on_tgt: {}
+
+        - name: Initialize path analysis variables
+          ansible.builtin.set_fact:
+            non_compliant_devices: []
+
+        # Process FC paths and check compliance
+        - name: Process data and generate output for AIX FC
+          when: connection_type == "FC"
+          block:
+
+            # Count active and inactive FC paths per target node
+            - name: Process active and inactive paths on target for AIX
+              ansible.builtin.set_fact:
+                active_paths_on_tgt: >-
+                  {%- set result = active_paths_on_tgt.copy() -%}
+                  {%- for key, value in final_out.items() -%}
+                    {%- set dm = value.dm -%}
+                    {%- set uuid = key -%}
+                    {%- if dm not in result -%}
+                      {%- set _ = result.update({dm: {}}) -%}
+                    {%- endif -%}
+                    {%- set _ = result[dm].update({'uuid': uuid}) -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set node_name = tgt_data.name -%}
+                      {%- set ns = namespace(active_count=0, inactive_count=0) -%}
+                      {%- for wwpn in tgt_data.get('wwpns', []) -%}
+                        {%- set ns.active_count = ns.active_count + (value.active.get(wwpn | lower, []) | length) -%}
+                        {%- set ns.inactive_count = ns.inactive_count + (value.inactive.get(wwpn | lower, []) | length) -%}
+                      {%- endfor -%}
+                      {%- set _ = result[dm].update({node_name: {'active_no_paths': ns.active_count, 'inactive_no_paths': ns.inactive_count}}) -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {%- set _ = result.update({'inventory_name': inventory_hostname}) -%}
+                  {{ result }}
+
+            # Check min active path requirement for FC
+            - name: Identify non-compliant devices for AIX FC
+              ansible.builtin.set_fact:
+                non_compliant_devices: >-
+                  {%- set result = non_compliant_devices -%}
+                  {%- for device, data in final_out.items() -%}
+                    {%- set dm_name = data['dm'] -%}
+                    {%- for port, targets in targetports_output_tgt.items() -%}
+                      {%- set node_name = targets.name -%}
+                      {%- set ns = namespace(active_count=0) -%}
+                      {%- for wwpn in targets.get('wwpns', []) -%}
+                        {%- set ns.active_count = ns.active_count + (data.active.get(wwpn | lower, []) | length) -%}
+                      {%- endfor -%}
+                      {%- if ns.active_count < min_active_path -%}
+                        {%- set _ = result.append("Device: {} {} node {} does not meet min path requirement which is {}".format(
+                              device, dm_name, node_name, min_active_path)) -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+        # Process iSCSI paths and check compliance
+        - name: Process data and generate output for AIX iSCSI
+          when: connection_type == "iscsi"
+          block:
+
+            # Count active and inactive iSCSI paths per target node
+            - name: Process active and inactive paths on target for AIX iSCSI
+              ansible.builtin.set_fact:
+                active_paths_on_tgt: >-
+                  {%- set result = active_paths_on_tgt.copy() -%}
+                  {%- for key, value in final_out.items() -%}
+                    {%- set dm = value.dm -%}
+                    {%- set uuid = key -%}
+                    {%- if dm not in result -%}
+                      {%- set _ = result.update({dm: {}}) -%}
+                    {%- endif -%}
+                    {%- set _ = result[dm].update({'uuid': uuid}) -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set node_name = tgt_data.name -%}
+                      {%- set iqn = tgt_data.iscsi_name | lower -%}
+                      {%- set active_count = value.active.get(iqn, []) | length -%}
+                      {%- set inactive_count = value.inactive.get(iqn, []) | length -%}
+                      {%- set _ = result[dm].update({node_name: {'active_no_paths': active_count, 'inactive_no_paths': inactive_count}}) -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {%- set _ = result.update({'inventory_name': inventory_hostname}) -%}
+                  {{ result }}
+
+            # Check min active path requirement for iSCSI
+            - name: Identify non-compliant devices for AIX iSCSI
+              ansible.builtin.set_fact:
+                non_compliant_devices: >-
+                  {%- set result = non_compliant_devices -%}
+                  {%- if final_out | length == 0 -%}
+                    {%- set _ = result.append("No iSCSI paths to target system nodes were found on this host") -%}
+                  {%- endif -%}
+                  {%- for device, data in final_out.items() -%}
+                    {%- set dm_name = data['dm'] -%}
+                    {%- for port, targets in targetports_output_tgt.items() -%}
+                      {%- set node_name = targets.name -%}
+                      {%- set active_count = data.active.get(targets.iscsi_name | lower, []) | length -%}
+                      {%- if active_count < min_active_path -%}
+                        {%- set _ = result.append("Device: {} {} node {} does not meet min path requirement which is {}".format(
+                              device, dm_name, node_name, min_active_path)) -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+        - name: Display AIX analysis results
+          ansible.builtin.debug:
+            var: active_paths_on_tgt
+
+        - name: Display AIX non-compliant devices
+          ansible.builtin.debug:
+            msg: "{{ non_compliant_devices }}"
+
+        # Store results for AIX
+        - name: Store results for AIX
+          ansible.builtin.set_fact:
+            updated_list:
+              active_paths_on_tgt: "{{ active_paths_on_tgt }}"
+              non_compliant_devices: "{{ non_compliant_devices }}"
+
+    # ESXi-specific NVMe tasks
+    - name: ESXi NVMe tasks
+      when: system_info.ansible_facts.ansible_system == "VMkernel"
+      block:
+
+        - name: Initialize NVMe path analysis variables
+          ansible.builtin.set_fact:
+            nvme_namespace_data: {}
+            active_paths_on_tgt: {}
+            non_compliant_devices: []
+
+        - name: Parse NVMe namespace data    # noqa: risky-shell-pipe
+          ansible.builtin.shell: |
+            esxcli nvme namespace list | awk 'NR > 2 {
+              name = $1
+              controller = $2
+              ns_id = $3
+              block_size = $4
+              capacity = $5
+              print name "|" controller "|" ns_id "|" block_size "|" capacity
+            }'
+          register: nvme_namespace_parsed
+          changed_when: false
+          failed_when: false
+
+        # nvme_namespace_parsed.stdout_lines
+        # Format: eui|controller_number|namespace_id|block_size|capacity_mb
+        # One line per path, so the same EUI repeats for each controller.
+        #   "eui.d00000000000000700507608129a81ac|392|1|512|102400"
+        #   "eui.d00000000000000800507608129a81ac|392|2|512|51200"
+        #   "eui.d00000000000000700507608129a81ac|394|1|512|102400"
+        #
+        # nvme_namespace_path_count.stdout_lines
+        # Format: eui|number_of_paths
+        #   "eui.d00000000000000700507608129a81ac|7"
+        #   "eui.d00000000000000800507608129a81ac|7"
+
+        - name: Count controllers per namespace (EUI)    # noqa: risky-shell-pipe
+          ansible.builtin.shell: |
+            esxcli nvme namespace list | awk 'NR > 2 {print $1}' | sort | uniq -c | awk '{print $2 "|" $1}'
+          register: nvme_namespace_path_count
+          changed_when: false
+          failed_when: false
+
+        - name: Build NVMe namespace dictionary with path counts
+          ansible.builtin.set_fact:
+            nvme_namespace_data: >-
+              {{
+                nvme_namespace_data | combine({
+                  item.split('|')[0]: {
+                    'total_paths': item.split('|')[1] | int
+                  }
+                })
+              }}
+          loop: "{{ nvme_namespace_path_count.stdout_lines }}"
+          when: nvme_namespace_path_count.stdout_lines | length > 0
+
+        - name: Add namespace details to dictionary
+          ansible.builtin.set_fact:
+            nvme_namespace_data: >-
+              {{
+                nvme_namespace_data | combine({
+                  item.split('|')[0]: nvme_namespace_data[item.split('|')[0]] | combine({
+                    'controller': item.split('|')[1],
+                    'namespace_id': item.split('|')[2],
+                    'block_size': item.split('|')[3],
+                    'capacity_mb': item.split('|')[4]
+                  })
+                }, recursive=True)
+              }}
+          loop: "{{ nvme_namespace_parsed.stdout_lines }}"
+          when:
+            - nvme_namespace_parsed.stdout_lines | length > 0
+            - item.split('|')[0] in nvme_namespace_data
+
+        # nvme_namespace_data
+        #
+        # {
+        #   "eui.d00000000000000700507608129a81ac": {
+        #     "total_paths": 7,
+        #     "controller": "404",
+        #     "namespace_id": "1",
+        #     "block_size": "512",
+        #     "capacity_mb": "102400"
+        #   }
+        # }
+
+        # Controller name format: <subsystem_nqn>#<adapter>#<wwnn>:<wwpn>
+        - name: Process NVMe-FC validation
+          when: connection_type == "nvme_fc"
+          block:
+
+            - name: Parse NVMe-FC controllers to extract target WWPN and online state    # noqa: risky-shell-pipe
+              ansible.builtin.shell: |
+                esxcli nvme controller list | awk 'NR > 2 && $4 == "FC" {
+                  split($1, parts, ":")
+                  print $2 "|" tolower(parts[length(parts)]) "|" $5
+                }'
+              register: nvme_fc_controllers
+              changed_when: false
+              failed_when: false
+
+            - name: Build controller to target WWPN and online state mapping dictionary
+              ansible.builtin.set_fact:
+                nvme_fc_ctrl_map: >-
+                  {%- set result = {} -%}
+                  {%- for line in nvme_fc_controllers.stdout_lines -%}
+                    {%- set parts = line.split('|') -%}
+                    {%- set _ = result.update({parts[0]: {'target': parts[1], 'online': parts[2]}}) -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+            # nvme_fc_ctrl_map (sample output)
+            #
+            # {
+            #   "402": {"target": "50050768121947bb", "online": "true"},
+            #   "403": {"target": "50050768121a47bb", "online": "true"},
+            #   "404": {"target": "50050768121947bc", "online": "true"}
+            # }
+
+            # For every row of "esxcli nvme namespace list" (one row = one path):
+            # find the controller of that row in nvme_fc_ctrl_map
+            # find the target node whose WWPNs contain the controller's target WWPN
+            # add 1 to active_no_paths (controller online) or inactive_no_paths
+            - name: Build NVMe-FC path count per target (with actual WWPN matching and inactive paths)
+              ansible.builtin.set_fact:
+                active_paths_on_tgt: >-
+                  {%- set result = {} -%}
+                  {%- for eui_id in nvme_namespace_data.keys() -%}
+                    {%- set _ = result.update({eui_id: {}}) -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set _ = result[eui_id].update({
+                          tgt_data.name: {'active_no_paths': 0, 'inactive_no_paths': 0}
+                        }) -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {%- for line in nvme_namespace_parsed.stdout_lines -%}
+                    {%- set parts = line.split('|') -%}
+                    {%- set eui = parts[0] -%}
+                    {%- set ctrl = nvme_fc_ctrl_map.get(parts[1], {}) -%}
+                    {%- set counter = 'active_no_paths' if ctrl.get('online') == 'true' else 'inactive_no_paths' -%}
+                    {%- if ctrl and eui in result -%}
+                      {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                        {%- if ctrl.target in tgt_data.get('WWPNs', []) -%}
+                          {%- set current = result[eui][tgt_data.name][counter] -%}
+                          {%- set _ = result[eui][tgt_data.name].update({counter: current + 1}) -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- set _ = result.update({'inventory_name': inventory_hostname}) -%}
+                  {{ result }}
+
+            # A path counts as active only when its controller is online. For each
+            # EUI and each target node, the active paths are compared with
+            # min_active_path
+            - name: Identify non-compliant NVMe-FC devices (per-target validation)
+              ansible.builtin.set_fact:
+                non_compliant_devices: >-
+                  {%- set result = [] -%}
+                  {%- for eui_id in nvme_namespace_data.keys() -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set node_name = tgt_data.name -%}
+                      {%- set target_wwpns = tgt_data.get('WWPNs', []) -%}
+                      {%- set active_count = active_paths_on_tgt.get(eui_id, {}).get(node_name, {}).get('active_no_paths', 0) -%}
+                      {%- if active_count < min_active_path -%}
+                        {%- set _ = result.append(
+                            "Device: " ~ eui_id ~ " to target " ~ node_name
+                            ~ " (WWPNs: " ~ target_wwpns | join(', ') ~ ") has " ~ active_count
+                            ~ " paths, minimum required is " ~ min_active_path
+                          ) -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+        # Controller name format: <subsystem_nqn>#<adapter>#<ip>:<port>
+        - name: Process NVMe-TCP validation
+          when: connection_type == "nvme_tcp"
+          block:
+
+            - name: Parse NVMe-TCP controllers to extract target IP and online state    # noqa: risky-shell-pipe
+              ansible.builtin.shell: |
+                esxcli nvme controller list | awk 'NR > 2 && $4 == "TCP" {
+                  split($1, parts, "#")
+                  target_ip = parts[3]
+                  sub(/:[0-9]+$/, "", target_ip)
+                  print $2 "|" target_ip "|" $5
+                }'
+              register: nvme_tcp_controllers
+              changed_when: false
+              failed_when: false
+
+            - name: Build controller to target IP and online state mapping dictionary
+              ansible.builtin.set_fact:
+                nvme_tcp_ctrl_map: >-
+                  {%- set result = {} -%}
+                  {%- for line in nvme_tcp_controllers.stdout_lines -%}
+                    {%- set parts = line.split('|') -%}
+                    {%- set _ = result.update({parts[0]: {'target': parts[1], 'online': parts[2]}}) -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+            # nvme_tcp_ctrl_map (sample output)
+            # Key is the controller number, as listed in "esxcli nvme namespace list".
+            #
+            # {
+            #   "24361": {"target": "192.168.27.x", "online": "true"},
+            #   "24421": {"target": "192.168.27.x", "online": "true"}
+            # }
+
+            # controller's target IP (not WWPN) is matched against
+            # the IPs of each target node in targetports_output_tgt.
+            - name: Build NVMe-TCP path count per target (with actual IP matching and inactive paths)
+              ansible.builtin.set_fact:
+                active_paths_on_tgt: >-
+                  {%- set result = {} -%}
+                  {%- for eui_id in nvme_namespace_data.keys() -%}
+                    {%- set _ = result.update({eui_id: {}}) -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set _ = result[eui_id].update({
+                          tgt_data.name: {'active_no_paths': 0, 'inactive_no_paths': 0}
+                        }) -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {%- for line in nvme_namespace_parsed.stdout_lines -%}
+                    {%- set parts = line.split('|') -%}
+                    {%- set eui = parts[0] -%}
+                    {%- set ctrl = nvme_tcp_ctrl_map.get(parts[1], {}) -%}
+                    {%- set counter = 'active_no_paths' if ctrl.get('online') == 'true' else 'inactive_no_paths' -%}
+                    {%- if ctrl and eui in result -%}
+                      {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                        {%- if ctrl.target in tgt_data.get('IPs', []) -%}
+                          {%- set current = result[eui][tgt_data.name][counter] -%}
+                          {%- set _ = result[eui][tgt_data.name].update({counter: current + 1}) -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- set _ = result.update({'inventory_name': inventory_hostname}) -%}
+                  {{ result }}
+
+            - name: Identify non-compliant NVMe-TCP devices (per-target validation)
+              ansible.builtin.set_fact:
+                non_compliant_devices: >-
+                  {%- set result = [] -%}
+                  {%- for eui_id in nvme_namespace_data.keys() -%}
+                    {%- for tgt_id, tgt_data in targetports_output_tgt.items() -%}
+                      {%- set node_name = tgt_data.name -%}
+                      {%- set target_ips = tgt_data.get('IPs', []) -%}
+                      {%- set active_count = active_paths_on_tgt.get(eui_id, {}).get(node_name, {}).get('active_no_paths', 0) -%}
+                      {%- if active_count < min_active_path -%}
+                        {%- set _ = result.append(
+                            "Device: " ~ eui_id ~ " to target " ~ node_name
+                            ~ " (IPs: " ~ target_ips | join(', ') ~ ") has " ~ active_count
+                            ~ " paths, minimum required is " ~ min_active_path
+                          ) -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+        # ===============================
+        # active_paths_on_tgt
+        # ===============================
+        #
+        # Number of online (active) and offline (inactive) paths from each
+        # namespace (EUI) to each target node.
+        #
+        # {
+        #   "eui.d00000000000000700507608129a81ac": {
+        #     "node1": {"active_no_paths": 2, "inactive_no_paths": 0},
+        #     "node2": {"active_no_paths": 1, "inactive_no_paths": 0}
+        #   },
+        #   "eui.d00000000000000800507608129a81ac": {
+        #     "node1": {"active_no_paths": 2, "inactive_no_paths": 0},
+        #     "node2": {"active_no_paths": 1, "inactive_no_paths": 0}
+        #   },
+        #   "inventory_name": "esxi1"
+        # }
+        #
+        # non_compliant_devices
+        #
+        # [
+        #   "Device: eui.d00000000000000700507608129a81ac to target node2 (WWPNs: 50050768121947bc) has 1 paths, minimum required is 2",
+        #   "Device: eui.d00000000000000800507608129a81ac to target node2 (WWPNs: 50050768121947bc) has 1 paths, minimum required is 2"
+        # ]
+
+        - name: Display ESXi NVMe analysis results
+          ansible.builtin.debug:
+            var: active_paths_on_tgt
+
+        - name: Display ESXi NVMe non-compliant devices
+          ansible.builtin.debug:
+            msg: "{{ non_compliant_devices }}"
+
+        - name: Merge dictionary for ESXi
+          ansible.builtin.set_fact:
+            updated_list: "{{ {'active_paths_on_tgt': active_paths_on_tgt, 'non_compliant_devices': non_compliant_devices} }}"
 
     - name: Append matched hosts to a JSON file if found
       when: updated_list | length > 0

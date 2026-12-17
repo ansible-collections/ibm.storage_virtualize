@@ -63,7 +63,7 @@ options:
     topology:
         description:
             - Specifies the policy topology.
-        choices: [ 2-site-async-dr, 2-site-ha, async-dr ]
+        choices: [ 2-site-async-dr, 2-site-ha, async-dr, sync-dr ]
         type: str
     location1system:
         description:
@@ -86,6 +86,7 @@ options:
             - Specifies the RPO alert threshold in seconds.
               The minimum value is 60 (1 minute) and the maximum value is 86400 (1 day).
             - The value must be a multiple of 60 seconds.
+            - Invalid when I(topology=sync-dr).
         type: int
     validate_certs:
         description:
@@ -94,7 +95,8 @@ options:
         type: bool
     partition:
         description:
-            - Specifies the name or UUID of the storage partition to be assigned to async-dr replication policy.
+            - Specifies the name or UUID of the storage partition to be assigned to async-dr or sync-dr replication policy.
+            - Required when I(topology=async-dr) or I(topology=sync-dr).
             - Applies when I(state=present).
             - Supported from Storage Virtualize family systems 8.7.1.0 or later.
         type: str
@@ -103,6 +105,7 @@ options:
         description:
             - When specified as I(yes), snapshots created for volumes and volume groups associated with the policy will be replicated to the remote system.
             - Applies when I(state=present) and I(topology=2-site-ha).
+            - Invalid when I(topology=sync-dr).
             - Supported from Storage Virtualize family systems 8.7.3.0 or later.
         type: str
         choices: ['yes', 'no']
@@ -162,6 +165,15 @@ EXAMPLES = '''
     location2iogrp: 0
     state: present
     ha_snapshots: "yes"
+- name: Create synchronous DR replication policy
+  ibm.storage_virtualize.ibm_sv_manage_replication_policy:
+    clustername: "{{ cluster }}"
+    username: "{{ username }}"
+    password: "{{ password }}"
+    name: replication_policy0
+    topology: sync-dr
+    partition: partition0
+    state: present
 - name: Create DR replication policy with partition UUID
   ibm.storage_virtualize.ibm_sv_manage_replication_policy:
     clustername: "{{ cluster }}"
@@ -210,7 +222,7 @@ class IBMSVReplicationPolicy:
                 ),
                 topology=dict(
                     type='str',
-                    choices=['2-site-async-dr', '2-site-ha', 'async-dr']
+                    choices=['2-site-async-dr', '2-site-ha', 'async-dr', 'sync-dr']
                 ),
                 location1system=dict(
                     type='str',
@@ -291,16 +303,24 @@ class IBMSVReplicationPolicy:
                 self.module.fail_json(
                     msg='state=absent but following parameters have been passed: {0}'.format(invalid_exists)
                 )
-        if (self.topology == "async-dr" and not self.partition) or (self.topology != "async-dr" and self.partition):
-            self.module.fail_json(msg="DR policy async-dr and partition name must be used together to create a async-dr replication policy!!")
-        if self.topology == "async-dr":
-            invalids = ('location1system', 'location1iogrp', 'location2system', 'location2iogrp')
+        if self.topology in ("async-dr", "sync-dr"):
+            if not self.partition:
+                self.module.fail_json(
+                    msg="Parameter 'partition' is required when topology is '{0}'.".format(self.topology)
+                )
+            invalids = ['location1system', 'location1iogrp', 'location2system', 'location2iogrp']
+            if self.topology == "sync-dr":
+                invalids.append('rpoalert')
             invalid_exists = ', '.join((var for var in invalids if not getattr(self, var) in {'', None}))
 
             if invalid_exists:
                 self.module.fail_json(
-                    msg="For topology 'async-dr' these parameters are invalid {0}".format(invalid_exists)
+                    msg="For topology '{0}' these parameters are invalid: {1}".format(self.topology, invalid_exists)
                 )
+        elif self.partition:
+            self.module.fail_json(
+                msg="Parameter 'partition' is valid only when topology is 'async-dr' or 'sync-dr'."
+            )
         if self.ha_snapshots and getattr(self, "topology", None) != "2-site-ha":
             self.module.fail_json(
                 msg="CMMVC1255E The command failed because the specified topology does not support highly-available snapshots"
@@ -370,9 +390,9 @@ class IBMSVReplicationPolicy:
         if self.location2system and self.location2system != data.get('location2_system_name') and self.location2system != data.get('location2_system_id'):
             props['location1system'] = self.location1system
         if 'partition' in props:
-            if is_uuid(self.partition) and data.get('partition_uuid'):
+            if is_uuid(self.partition):
                 partition_info = self.restapi.svc_obj_info(cmd='lspartition', cmdopts=None, cmdargs=[data.get('partition_name')])
-                if partition_info and self.partition == partition_info.get('partition_uuid'):
+                if partition_info and self.partition == partition_info.get('uuid'):
                     props.pop('partition')
         self.log("Replication policy modification data: %s", props)
         return props

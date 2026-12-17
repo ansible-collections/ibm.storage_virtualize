@@ -5,3 +5,4 @@ io_stability_time: 60
 inventory_file: inventory.ini
 logpath: /tmp/playbook.debug
 temp_file_location: /tmp
+aix_path_failure_wait_time: 60   # AIX only: seconds to wait at commit for source paths to be marked failed, before removing them

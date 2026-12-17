@@ -4,6 +4,20 @@ IBM Storage Virtualize Release Notes
 
 .. contents:: Topics
 
+v3.6.0
+======
+
+Release Summary
+---------------
+
+Added support for sync-dr topology in replication policy, snapshotpolicy for partition, enhanced host rescan playbook with support for NVMe-FC and NVMe-iSCSI on ESXi host, and for AIX host along with SAN boot volume for FC and iSCSI.
+
+Minor Changes
+-------------
+
+- ibm_sv_manage_replication_policy - Added support for sync-dr topology.
+- ibm_sv_manage_snapshotpolicy - Added support for snapshotpolicy for partition.
+
 v3.5.0
 ======
 

@@ -1,0 +1,489 @@
+---
+# AIX host actions during partition migration (bootlist update and source path removal)
+
+# Play 1: Load AIX host list and source iSCSI IP map
+- name: Load AIX Host List on Localhost
+  hosts: localhost
+  gather_facts: false
+  tasks:
+
+    # Validate required extra vars
+    - name: Validate required input variables
+      ansible.builtin.assert:
+        that:
+          - file_name is defined
+          - stage is defined
+          - stage in ['rescan', 'commit', 'detect']
+        fail_msg: "Please provide 'file_name' and 'stage' (must be 'rescan', 'commit' or 'detect')."
+
+    # Read matched_hosts.json from file
+    - name: Read data provided by host_identification.yml playbook from file.
+      ansible.builtin.slurp:
+        src: "{{ file_name }}/matched_hosts.json"
+      register: host_matched_file
+
+    # Parse matched hosts JSON
+    - name: Parse matched hosts content.
+      ansible.builtin.set_fact:
+        host_matched_list_processed: "{{ host_matched_file['content'] | b64decode | from_json }}"
+
+    # Extract AIX inventory hostnames
+    - name: Extract AIX inventory hostnames
+      ansible.builtin.set_fact:
+        aix_hosts: >-
+          {{
+            host_matched_list_processed
+            | selectattr('host_type', 'equalto', 'AIX')
+            | map(attribute='inventory_hostname')
+            | unique
+            | list
+          }}
+
+    # Check if source host file exists
+    - name: Check if source host file exists.
+      ansible.builtin.stat:
+        path: "{{ file_name }}/matched_hosts_source.json"
+      register: source_hosts_stat
+
+    # Read source host data if available
+    - name: Read source host data provided by host_identification.yml playbook from file.
+      ansible.builtin.slurp:
+        src: "{{ file_name }}/matched_hosts_source.json"
+      register: source_hosts_file
+      when: source_hosts_stat.stat.exists
+
+    # Build mapping between inventory_hostname and source iSCSI IPs
+    - name: Build mapping between inventory_hostname and source iscsi_ips.
+      ansible.builtin.set_fact:
+        source_iscsi_ip_map: >-
+          {%- set res = {} -%}
+          {%- if source_hosts_stat.stat.exists -%}
+            {%- for entry in (source_hosts_file['content'] | b64decode | from_json) -%}
+              {%- if entry.connection == 'iscsi' and entry.iscsi_ips is defined -%}
+                {%- set _ = res.update({entry.inventory_hostname: (res.get(entry.inventory_hostname, []) + entry.iscsi_ips) | unique | list}) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ res }}
+
+    - name: Display matched AIX hosts
+      ansible.builtin.debug:
+        msg: "Matched AIX hosts for host actions (stage={{ stage }}): {{ aix_hosts }}"
+
+
+# Play 2: Execute AIX host actions (bootlist update and source path removal)
+- name: Execute AIX Host Actions
+  hosts: "{{ hostvars['localhost'].aix_hosts | default([]) }}"
+  gather_facts: false
+  serial: 1
+  vars_files:
+    - vars.yml
+  tasks:
+
+    - name: Load target data for host actions
+      when: stage == 'commit' or stage == 'rescan'
+      block:
+
+        # Read target ports data from vmd_output.json
+        - name: Read target ports JSON file from localhost
+          delegate_to: localhost
+          ansible.builtin.slurp:
+            src: "{{ file_name }}/vmd_output.json"
+          register: target_ports_json
+
+        # Parse target ports JSON
+        - name: Convert target ports JSON content to dictionary
+          ansible.builtin.set_fact:
+            targetports_output_tgt: "{{ target_ports_json.content | b64decode | from_json }}"
+
+        # Extract target WWPNs (lowercase)
+        - name: Extract target WWPN list (lowercase)
+          ansible.builtin.set_fact:
+            target_wwpns: >-
+              {%- set wwpns = [] -%}
+              {%- for nid, tgt in targetports_output_tgt.items() -%}
+                {%- for wwpn in tgt.get('wwpns', []) -%}
+                  {%- set _ = wwpns.append(wwpn | lower | trim) -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ wwpns }}
+
+        # Extract target IQNs (lowercase)
+        - name: Extract target IQN list (lowercase)
+          ansible.builtin.set_fact:
+            target_iqns: >-
+              {{
+                targetports_output_tgt.values()
+                | map(attribute='iscsi_name', default='')
+                | select
+                | map('lower')
+                | map('trim')
+                | list
+              }}
+            source_iscsi_ips: "{{ hostvars['localhost'].source_iscsi_ip_map[inventory_hostname] | default([]) }}"
+
+    # =========================================================================
+    # SECTION 1: Update Bootlist for SAN Boot Disks (Stages: rescan, commit)
+    # =========================================================================
+
+    # Query physical volumes in rootvg
+    - name: Query physical volumes in rootvg
+      ansible.builtin.command: lsvg -p rootvg
+      register: lsvg_rootvg_out
+      changed_when: false
+      failed_when: false
+
+    # Extract rootvg disk names
+    - name: Extract rootvg disk names
+      ansible.builtin.set_fact:
+        rootvg_disks: >-
+          {%- set disks = [] -%}
+          {%- if lsvg_rootvg_out.rc == 0 -%}
+            {%- for line in lsvg_rootvg_out.stdout_lines[2:] -%}
+              {%- set parts = line.split() -%}
+              {%- if parts | length > 0 and parts[0].startswith('hdisk') -%}
+                {%- set _ = disks.append(parts[0] | trim) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ disks }}
+
+    # List rootvg LVs; the boot LV is identified by TYPE 'boot'
+    - name: List logical volumes in rootvg
+      ansible.builtin.command: lsvg -l rootvg
+      register: lsvg_l_rootvg_out
+      changed_when: false
+      failed_when: false
+
+    # Extract the name(s) of logical volume(s) of type 'boot'
+    - name: Identify boot logical volume name(s) by type
+      ansible.builtin.set_fact:
+        boot_lvs: >-
+          {%- set lvs = [] -%}
+          {%- if lsvg_l_rootvg_out.rc == 0 -%}
+            {%- for line in lsvg_l_rootvg_out.stdout_lines[2:] -%}
+              {%- set parts = line.split() -%}
+              {%- if parts | length > 1 and parts[1] == 'boot' -%}
+                {%- set _ = lvs.append(parts[0] | trim) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ lvs }}
+
+    # Query the disk(s) holding each boot logical volume
+    - name: Query boot logical volume location
+      ansible.builtin.command: "lslv -l {{ item }}"
+      loop: "{{ boot_lvs }}"
+      register: lslv_boot_out
+      changed_when: false
+      failed_when: false
+
+    # Extract disk(s) containing the boot logical volume(s)
+    - name: Extract disk(s) containing boot logical volume
+      ansible.builtin.set_fact:
+        boot_lv_disks: >-
+          {%- set disks = [] -%}
+          {%- for res in lslv_boot_out.results | default([]) -%}
+            {%- if res.rc | default(1) == 0 -%}
+              {%- for line in res.stdout_lines[2:] -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length > 0 and parts[0].startswith('hdisk') and parts[0] not in disks -%}
+                  {%- set _ = disks.append(parts[0] | trim) -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ disks }}
+
+    # Determine candidate boot disks (rootvg and boot LV disk intersection)
+    - name: Determine candidate boot disks (intersection of rootvg and boot LV disks)
+      ansible.builtin.set_fact:
+        candidate_boot_disks: "{{ (rootvg_disks | intersect(boot_lv_disks)) if (rootvg_disks | length > 0 and boot_lv_disks | length > 0) else rootvg_disks }}"
+
+    # Query MPIO paths using lsmpio
+    - name: Query MPIO paths using lsmpio
+      ansible.builtin.command: lsmpio
+      register: lsmpio_out
+      changed_when: false
+      failed_when: false
+
+    # Filter candidate disks to SAN boot disks with FC or iSCSI paths
+    - name: Filter candidate disks to verified SAN boot disks (having FC or iSCSI paths)
+      ansible.builtin.set_fact:
+        san_boot_disks: >-
+          {%- set san_disks = [] -%}
+          {%- if lsmpio_out.rc == 0 and lsmpio_out.stdout_lines is defined -%}
+            {%- for cdisk in candidate_boot_disks -%}
+              {%- for line in lsmpio_out.stdout_lines -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length >= 6 and parts[0] == cdisk
+                      and (parts[4].startswith('fscsi') or parts[4].startswith('iscsi'))
+                      and cdisk not in san_disks -%}
+                  {%- set _ = san_disks.append(cdisk) -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ san_disks }}
+
+    # Check if host has SAN boot disk
+    - name: Check if host has SAN Boot disk
+      ansible.builtin.set_fact:
+        is_san_boot: "{{ (san_boot_disks | length > 0) | bool }}"
+
+    # Failed source paths still on the host mean the commit stage cleanup is pending.
+    - name: Check if source paths are still pending cleanup on this host (commit stage)
+      ansible.builtin.set_fact:
+        commit_cleanup_pending: >-
+          {%- set ns = namespace(pending=false) -%}
+          {%- if lsmpio_out.rc == 0 and lsmpio_out.stdout_lines is defined -%}
+            {%- for line in lsmpio_out.stdout_lines -%}
+              {%- set p = line.split() -%}
+              {%- if p | length >= 6 and p[0].startswith('hdisk') and p[2] | lower == 'failed' -%}
+                {%- if p[4] | lower is match('^fscsi') and (p[5].split(',')[0] | lower | trim) not in target_wwpns -%}
+                  {%- set ns.pending = true -%}
+                {%- elif p[4] | lower is match('^iscsi') -%}
+                  {%- set conn = p[5].split(',') -%}
+                  {%- if conn | length >= 2 and (conn[1] | trim) in source_iscsi_ips and (conn[0] | lower | trim) not in target_iqns -%}
+                    {%- set ns.pending = true -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ ns.pending }}
+      when: stage == 'commit'
+
+    - name: Skip host actions when only_if_pending is set and nothing is pending
+      ansible.builtin.debug:
+        msg: "No pending commit stage actions on {{ inventory_hostname }} (no failed source paths). Nothing to do."
+      when:
+        - only_if_pending | default(false) | bool
+        - not (commit_cleanup_pending | default(false) | bool)
+
+    # Result line parsed by discover_multipath_devices.yml from the stdout of this playbook (keep the format)
+    - name: Report SAN boot detection result.
+      ansible.builtin.debug:
+        msg: "SAN_BOOT_RESULT host={{ inventory_hostname }} is_san_boot={{ is_san_boot }} disks={{ san_boot_disks | join(',') }}"
+
+    - name: Log message when disk is not a SAN boot disk
+      ansible.builtin.debug:
+        msg: >-
+          Disk being migrated on {{ inventory_hostname }} is NOT a SAN boot disk
+          (data-only disk or no rootvg SAN boot disk found). Skipping bootlist update.
+      when: not is_san_boot
+
+    # Process and update bootlist for verified SAN boot disks
+    - name: Process and update bootlist for SAN boot disk
+      when:
+        - is_san_boot
+        - stage == 'commit' or stage == 'rescan'
+        - (not (only_if_pending | default(false) | bool)) or (commit_cleanup_pending | default(false) | bool)
+      block:
+
+        # Set primary SAN boot disk
+        - name: Set primary SAN boot disk
+          ansible.builtin.set_fact:
+            boot_disk: "{{ san_boot_disks[0] }}"
+
+        # Retrieve current bootlist
+        - name: Retrieve current bootlist
+          ibm.power_aix.bootlist:
+          register: current_bootlist_out
+          failed_when: false
+
+        - name: Display current bootlist before update
+          ansible.builtin.debug:
+            msg: "Current bootlist on {{ inventory_hostname }}: {{ current_bootlist_out.ansible_facts.bootlist.normal | default([]) }}"
+
+        # Classify enabled paths into source and target path IDs
+        - name: Parse and classify enabled paths into source and target for boot disk
+          ansible.builtin.set_fact:
+            source_enabled_pathids: >-
+              {%- set src_ids = [] -%}
+              {%- for line in lsmpio_out.stdout_lines -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length >= 6 and parts[0] == boot_disk -%}
+                  {%- set path_id = parts[1] | trim -%}
+                  {%- set status = parts[2] | trim | lower -%}
+                  {%- set parent = parts[4] | trim | lower -%}
+                  {%- set conn = parts[5] | trim -%}
+                  {%- set target_id = conn.split(',')[0] | lower | trim -%}
+                  {%- if status == 'enabled' -%}
+                    {%- if parent.startswith('fscsi') and target_id not in target_wwpns -%}
+                      {%- set _ = src_ids.append(path_id) -%}
+                    {%- elif parent.startswith('iscsi') and target_id not in target_iqns -%}
+                      {%- set _ = src_ids.append(path_id) -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ src_ids }}
+            target_enabled_pathids: >-
+              {%- set tgt_ids = [] -%}
+              {%- for line in lsmpio_out.stdout_lines -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length >= 6 and parts[0] == boot_disk -%}
+                  {%- set path_id = parts[1] | trim -%}
+                  {%- set status = parts[2] | trim | lower -%}
+                  {%- set parent = parts[4] | trim | lower -%}
+                  {%- set conn = parts[5] | trim -%}
+                  {%- set target_id = conn.split(',')[0] | lower | trim -%}
+                  {%- if status == 'enabled' -%}
+                    {%- if parent.startswith('fscsi') and target_id in target_wwpns -%}
+                      {%- set _ = tgt_ids.append(path_id) -%}
+                    {%- elif parent.startswith('iscsi') and target_id in target_iqns -%}
+                      {%- set _ = tgt_ids.append(path_id) -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ tgt_ids }}
+
+        # Select path IDs for rescan stage (up to 2 source + 3 target)
+        - name: Determine path IDs for rescan stage (2 source + 3 target)
+          ansible.builtin.set_fact:
+            selected_path_ids: >-
+              {%- set pids = [] -%}
+              {%- for pid in source_enabled_pathids[:2] -%}
+                {%- set _ = pids.append(pid) -%}
+              {%- endfor -%}
+              {%- set slots_left = 5 - (pids | length) -%}
+              {%- for pid in target_enabled_pathids[:slots_left] -%}
+                {%- set _ = pids.append(pid) -%}
+              {%- endfor -%}
+              {{ pids }}
+          when: stage == 'rescan'
+
+        # Select path IDs for commit stage (up to 5 target paths)
+        - name: Determine path IDs for commit stage (up to 5 target paths)
+          ansible.builtin.set_fact:
+            selected_path_ids: "{{ target_enabled_pathids[:5] }}"
+          when: stage == 'commit'
+
+        - name: Display selected path IDs for bootlist update
+          ansible.builtin.debug:
+            msg: "Updating bootlist on {{ boot_disk }} with path IDs: {{ selected_path_ids }} (stage={{ stage }})"
+
+        # Update bootlist on AIX for SAN boot disk
+        - name: Update bootlist on AIX for SAN boot disk
+          ibm.power_aix.bootlist:
+            normal:
+              - device: "{{ boot_disk }}"
+                pathid: "{{ selected_path_ids | join(',') }}"
+          register: bootlist_update_out
+          when: selected_path_ids | length > 0
+
+        - name: Display verified bootlist output
+          ansible.builtin.debug:
+            msg:
+              - "Bootlist update completed for {{ boot_disk }} (stage={{ stage }})"
+              - "New bootlist: {{ ansible_facts.bootlist.normal | default(current_bootlist_out.ansible_facts.bootlist.normal | default([])) }}"
+
+
+    # =========================================================================
+    # SECTION 2: Remove Failed Source Paths on AIX (Commit Stage Only)
+    # =========================================================================
+    - name: Remove failed source paths on AIX after migration commit
+      when:
+        - stage == 'commit'
+        - (not (only_if_pending | default(false) | bool)) or (commit_cleanup_pending | default(false) | bool)
+      block:
+
+        - name: Waiting for AIX to mark the source paths as failed.
+          delegate_to: localhost
+          ansible.builtin.wait_for:
+            timeout: "{{ aix_path_failure_wait_time | int }}"
+          when: aix_path_failure_wait_time | int > 0
+
+        # Query current MPIO paths using lsmpio
+        - name: Query MPIO paths before removal using lsmpio
+          ansible.builtin.command: lsmpio
+          register: lsmpio_before
+          changed_when: false
+
+        # Identify failed source paths to remove (FC and iSCSI)
+        - name: Identify failed source paths to remove
+          ansible.builtin.set_fact:
+            enabled_disks: >-
+              {%- set disks = [] -%}
+              {%- for line in lsmpio_before.stdout_lines -%}
+                {%- set p = line.split() -%}
+                {%- if p | length >= 6 and p[0].startswith('hdisk') and p[2] | lower == 'enabled' and p[0] not in disks -%}
+                  {%- set _ = disks.append(p[0]) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ disks }}
+            fc_source_paths_to_remove: >-
+              {%- set res = [] -%}
+              {%- for line in lsmpio_before.stdout_lines -%}
+                {%- set p = line.split() -%}
+                {%- if p | length >= 6 and p[0].startswith('hdisk') and p[2] | lower == 'failed' and p[4] | lower is match('^fscsi')
+                       and (p[5].split(',')[0] | lower | trim) not in target_wwpns -%}
+                  {%- set _ = res.append({'disk': p[0], 'path_id': p[1], 'parent': p[4], 'connection': p[5]}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ res }}
+            iscsi_source_paths_to_remove: >-
+              {%- set res = [] -%}
+              {%- for line in lsmpio_before.stdout_lines -%}
+                {%- set p = line.split() -%}
+                {%- if p | length >= 6 and p[0].startswith('hdisk') and p[2] | lower == 'failed' and p[4] | lower is match('^iscsi') -%}
+                  {%- set conn = p[5].split(',') -%}
+                  {%- if conn | length >= 2 and (conn[1] | trim) in source_iscsi_ips and (conn[0] | lower | trim) not in target_iqns -%}
+                    {%- set _ = res.append({'disk': p[0], 'path_id': p[1], 'parent': p[4], 'connection': p[5]}) -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ res }}
+
+        - name: Display failed source paths identified for removal
+          ansible.builtin.debug:
+            msg:
+              - "FC source paths to remove: {{ fc_source_paths_to_remove }}"
+              - "iSCSI source paths to remove: {{ iscsi_source_paths_to_remove }}"
+
+        # Remove failed FC source paths using rmpath
+        - name: Remove the failed FC source paths
+          ansible.builtin.command:
+            argv:
+              - rmpath
+              - -d
+              - -l
+              - "{{ item.disk }}"
+              - -p
+              - "{{ item.parent }}"
+              - -w
+              - "{{ item.connection }}"
+          loop: "{{ fc_source_paths_to_remove }}"
+          loop_control:
+            label: "{{ item.disk }} path {{ item.path_id }} ({{ item.parent }} {{ item.connection }})"
+          when: item.disk in enabled_disks
+          register: fc_rmpath_out
+          changed_when: true
+
+        # Remove failed iSCSI source paths using rmpath
+        - name: Remove the failed iSCSI source paths
+          ansible.builtin.command:
+            argv:
+              - rmpath
+              - -d
+              - -l
+              - "{{ item.disk }}"
+              - -p
+              - "{{ item.parent }}"
+              - -w
+              - "{{ item.connection }}"
+          loop: "{{ iscsi_source_paths_to_remove }}"
+          loop_control:
+            label: "{{ item.disk }} path {{ item.path_id }} ({{ item.parent }} {{ item.connection }})"
+          when: item.disk in enabled_disks
+          register: iscsi_rmpath_out
+          changed_when: true
+
+        - name: Display source path removal completion
+          ansible.builtin.debug:
+            msg: >-
+              Successfully removed
+              {{ (fc_source_paths_to_remove | length) + (iscsi_source_paths_to_remove | length) }}
+              failed source paths on {{ inventory_hostname }}.

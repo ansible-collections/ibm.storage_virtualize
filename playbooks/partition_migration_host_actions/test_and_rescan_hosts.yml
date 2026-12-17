@@ -2,13 +2,25 @@
   ibm.storage_virtualize.ibm_svc_info:
     gather_subset: "host"
     clustername: "{{ ansible_host }}"
-    username: "{{ ansible_user }}"
-    password: "{{ ansible_password }}"
+    token: "{{ auth.token }}"
     objectname: "{{ item.id }}"
     log_path: "{{ logpath }}"
   changed_when: false
   register: shared_targetports_output1
   loop: "{{ lshost_output.Host }}"
+
+  # ===============================
+  # shared_targetports_output1
+  # ===============================
+  #
+  # {
+  #   "id": "0",
+  #   "name": "tcp-nvmehost1",
+  #   "protocol": "tcpnvme",
+  #   "portset_name": "tcp_portset",
+  #   "partition_name": "New_Partition",
+  #   "discovery_status": "ready"
+  # }
 
 - name: Initialize extracted_hosts list
   ansible.builtin.set_fact:
@@ -76,6 +88,64 @@
   ansible.builtin.set_fact:
     extracted_hosts1: "{{ extracted_hosts_tmp1 | default([]) | combine }}"
 
+- name: Extract relevant NVMe-FC host data for the identified partition.
+  ansible.builtin.set_fact:
+    extracted_hosts1: >-
+      {{
+        extracted_hosts1 | combine({
+          item.Host.id | int: {
+            "inventory_hostname": inventory_hostname,
+            "name": item.Host.name,
+            "partition": item.Host.partition_name | default(""),
+            "type": "nvme_fc"
+          }
+        })
+      }}
+  loop: "{{ shared_targetports_output1.results }}"
+  when: item.Host.partition_name == partition_name and item.Host.discovery_status != 'ready' and item.Host.protocol == 'fcnvme'
+
+  # ===============================
+  # extracted_hosts1
+  # ===============================
+  #
+  # {
+  #   "1": {
+  #     "inventory_hostname": "fs1",
+  #     "name": "fc-nvmehost1",
+  #     "partition": "Marvel_Partition",
+  #     "type": "nvme_fc"
+  #   }
+  # }
+
+- name: Extract relevant NVMe-TCP host data for the identified partition.
+  ansible.builtin.set_fact:
+    extracted_hosts1: >-
+      {{
+        extracted_hosts1 | combine({
+          item.Host.id | int: {
+            "inventory_hostname": inventory_hostname,
+            "name": item.Host.name,
+            "partition": item.Host.partition_name | default(""),
+            "type": "nvme_tcp"
+          }
+        })
+      }}
+  loop: "{{ shared_targetports_output1.results }}"
+  when: item.Host.partition_name == partition_name and item.Host.discovery_status != 'ready' and item.Host.protocol == 'nvme'
+
+  # ===============================
+  # extracted_hosts1
+  # ===============================
+  #
+  # {
+  #   "0": {
+  #     "inventory_hostname": "fs1",
+  #     "name": "tcp-nvmehost1",
+  #     "partition": "New_Partition",
+  #     "type": "nvme_tcp"
+  #   }
+  # }
+
 # for fc hosts
 - name: Extract all fc host names from extracted_hosts1
   ansible.builtin.set_fact:
@@ -114,11 +184,11 @@
   when: filtered_host_matched_list_fc != []
 
 # for iscsi hosts
-- name: Extract all host names from extracted_hosts
+- name: Extract all iscsi host names from extracted_hosts
   ansible.builtin.set_fact:
     extracted_host_names_iscsi: "{{ extracted_hosts1.values() | selectattr('type', 'equalto', 'iscsi') | map(attribute='name') | list }}"
 
-- name: Filter host_matched_list_processed based on extracted_hosts
+- name: Filter host_matched_list_processed_iscsi based on extracted_hosts1
   ansible.builtin.set_fact:
     filtered_host_matched_list_iscsi: >-
       {{
@@ -127,17 +197,15 @@
         | selectattr('iscsi_host_name', 'in', extracted_host_names_iscsi)
         | list
       }}
-- name: Debug filtered_host_matched_list
-  ansible.builtin.debug:
-    var: filtered_host_matched_list_iscsi
 
 - name: Save filtered hosts iscsi to JSON file
   ansible.builtin.copy:
     content: "{{ filtered_host_matched_list_iscsi | to_nice_json }}"
     dest: "{{ file_path }}/matched_hosts.json"
     mode: '0644'
+  when: filtered_host_matched_list_iscsi != []
 
-- name: Check and include rescan tasks if needed then rescan the multipath
+- name: Check and include discovery tasks for iSCSI hosts
   ansible.builtin.command:
     cmd: "ansible-playbook discover_multipath_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} rescan_flag=yes'"
   changed_when: false
@@ -148,6 +216,114 @@
     timeout: "{{ io_stability_time | int }}"
   when: filtered_host_matched_list_iscsi != []
 
+# for NVMe-FC hosts
+- name: Extract all NVMe-FC host names from extracted_hosts1
+  ansible.builtin.set_fact:
+    extracted_host_names_nvme_fc: "{{ extracted_hosts1.values() | selectattr('type', 'equalto', 'nvme_fc') | map(attribute='name') | list }}"
+
+- name: Filter host_matched_list_processed_nvme_fc based on extracted_hosts1
+  ansible.builtin.set_fact:
+    filtered_host_matched_list_nvme_fc: >-
+      {{
+        host_matched_list_processed
+        | selectattr('nvme_host_name', 'defined')
+        | selectattr('nvme_host_name', 'in', extracted_host_names_nvme_fc)
+        | list
+      }}
+
+  # ===============================
+  # filtered_host_matched_list_nvme_fc
+  # ===============================
+  #
+  # [
+  #   {
+  #     "connection": "nvme_fc",
+  #     "host_type": "VMkernel",
+  #     "inventory_hostname": "esxi1",
+  #     "nvme_fc_adapters": ["vmhba66"],
+  #     "nvme_fc_target_port_map": {
+  #       "0x50050768120047BB": ["0x50050768121947BB", "0x50050768121A47BB"],
+  #       "0x50050768120047BC": ["0x50050768121947BC"]
+  #     },
+  #     "nvme_host_name": "fc-nvmehost1"
+  #   }
+  # ]
+  #
+
+- name: Debug filtered_host_matched_list_nvme_fc
+  ansible.builtin.debug:
+    var: filtered_host_matched_list_nvme_fc
+
+- name: Save filtered hosts NVMe-FC to JSON file
+  ansible.builtin.copy:
+    content: "{{ filtered_host_matched_list_nvme_fc | to_nice_json }}"
+    dest: "{{ file_path }}/matched_hosts.json"
+    mode: '0644'
+  when: filtered_host_matched_list_nvme_fc != []
+
+- name: Check and include discovery tasks for NVMe-FC hosts
+  ansible.builtin.command:
+    cmd: "ansible-playbook discover_nvme_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} connection_type=nvme_fc'"
+  changed_when: false
+  when: filtered_host_matched_list_nvme_fc != []
+
+- name: Waiting for IO to stabilize.
+  ansible.builtin.wait_for:
+    timeout: "{{ io_stability_time | int }}"
+  when: filtered_host_matched_list_nvme_fc != []
+
+# for NVMe-TCP hosts
+- name: Extract all NVMe-TCP host names from extracted_hosts1
+  ansible.builtin.set_fact:
+    extracted_host_names_nvme_tcp: "{{ extracted_hosts1.values() | selectattr('type', 'equalto', 'nvme_tcp') | map(attribute='name') | list }}"
+
+- name: Filter host_matched_list_processed_nvme_tcp based on extracted_hosts1
+  ansible.builtin.set_fact:
+    filtered_host_matched_list_nvme_tcp: >-
+      {{
+        host_matched_list_processed
+        | selectattr('nvme_host_name', 'defined')
+        | selectattr('nvme_host_name', 'in', extracted_host_names_nvme_tcp)
+        | list
+      }}
+
+  # ===============================
+  # filtered_host_matched_list_nvme_tcp
+  # ===============================
+  #
+  # [
+  #   {
+  #     "connection": "nvme_tcp",
+  #     "host_type": "VMkernel",
+  #     "inventory_hostname": "esxi1",
+  #     "nvme_host_name": "tcp-nvmehost1",
+  #     "nvme_tcp_adapters": ["vmhba68"],
+  #     "nvme_tcp_ips": ["192.168.27.x", "192.168.27.x"]
+  #   }
+  # ]
+
+- name: Debug filtered_host_matched_list_nvme_tcp
+  ansible.builtin.debug:
+    var: filtered_host_matched_list_nvme_tcp
+
+- name: Save filtered hosts NVMe-TCP to JSON file
+  ansible.builtin.copy:
+    content: "{{ filtered_host_matched_list_nvme_tcp | to_nice_json }}"
+    dest: "{{ file_path }}/matched_hosts.json"
+    mode: '0644'
+  when: filtered_host_matched_list_nvme_tcp != []
+
+- name: Check and include discovery tasks for NVMe-TCP hosts
+  ansible.builtin.command:
+    cmd: "ansible-playbook discover_nvme_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} connection_type=nvme_tcp'"
+  changed_when: false
+  when: filtered_host_matched_list_nvme_tcp != []
+
+- name: Waiting for IO to stabilize.
+  ansible.builtin.wait_for:
+    timeout: "{{ io_stability_time | int }}"
+  when: filtered_host_matched_list_nvme_tcp != []
+
 - name: Run lspartition on flashsystem to verify the host discovery status
   ibm.storage_virtualize.ibm_svcinfo_command:
     clustername: "{{ ansible_host }}"
@@ -157,6 +333,8 @@
     log_path: "{{ logpath }}"
   register: partition_in_progress_info_2
 
+  # main.yml checks hosts_discovery_status after every pass. Anything other
+  # than "ready" (for example "need_rescan") triggers the next pass, up to 5.
 - name: Clean the lspartition output
   ansible.builtin.set_fact:
     partition_in_progress_info_output_1: "{{ (partition_in_progress_info_2.stdout | from_json) }}"

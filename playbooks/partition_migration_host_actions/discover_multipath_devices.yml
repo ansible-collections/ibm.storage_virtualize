@@ -323,6 +323,173 @@
                       Stdout: {{ relogin_result.stdout }}
                       Stderr: {{ relogin_result.stderr }}
 
+    # AIX
+    - name: AIX tasks
+      when: system_info.ansible_facts.ansible_system == "AIX"
+      block:
+
+        # Set target iSCSI IP list from inventory or portset mapping
+        - name: Set_fact for iscsi_ip
+          ansible.builtin.set_fact:
+            iscsi_ip_list: >-
+              {{
+                hostvars[inventory_hostname].ansible_iscsi_ips
+                if (hostvars[inventory_hostname].ansible_iscsi_ips | default([]) | length > 0)
+                else hostvars['localhost'].inv_iscsi_ip_map[inventory_hostname]
+              }}
+
+        # Find out whether the migrating disk is a SAN boot disk.
+        - name: Detect whether the disk is a SAN boot disk (aix_host_actions.yml, stage=detect).
+          ansible.builtin.command:
+            cmd: >-
+              ansible-playbook aix_host_actions.yml -i {{ ansible_inventory_sources | first }}
+              --limit {{ inventory_hostname }},localhost
+              -e 'file_name={{ file_name }} stage=detect'
+            chdir: "{{ playbook_dir }}"
+          delegate_to: localhost
+          register: aix_san_boot_detect
+          changed_when: false
+          failed_when: false
+
+        - name: Set disk type from the detection result.
+          ansible.builtin.set_fact:
+            aix_san_boot_match: >-
+              {{ aix_san_boot_detect.stdout | default('')
+              | regex_search('SAN_BOOT_RESULT host=' ~ (inventory_hostname | regex_escape) ~ ' is_san_boot=(True|False)', '\1') }}
+
+        - name: Set disk type and expected disc_policy.
+          ansible.builtin.set_fact:
+            aix_disk_type: "{{ 'san_boot' if (aix_san_boot_match and aix_san_boot_match[0] == 'True') else 'data_only' }}"
+            aix_expected_disc_policy: "{{ 'odm' if (aix_san_boot_match and aix_san_boot_match[0] == 'True') else 'file' }}"
+
+        - name: Show detected disk type.
+          ansible.builtin.debug:
+            msg: >-
+              {{ inventory_hostname }}: disk type is {{ aix_disk_type }}
+              (detection rc={{ aix_san_boot_detect.rc | default('n/a') }}).
+              Expected disc_policy={{ aix_expected_disc_policy }}.
+              {{ '' if aix_san_boot_match else 'No SAN_BOOT_RESULT line was found, so the disk is treated as data_only.' }}
+
+        # List all devices on AIX to locate iSCSI adapters
+        - name: List all devices on AIX to find iSCSI protocol device.
+          ansible.builtin.command: lsdev -C -F name
+          register: aix_all_devices_output
+          changed_when: false
+
+        # Filter iSCSI protocol devices (iscsiN)
+        - name: Filter iSCSI protocol devices (iscsiN).
+          ansible.builtin.set_fact:
+            aix_iscsi_devices: "{{ aix_all_devices_output.stdout_lines | select('match', '^iscsi[0-9]+$') | list }}"
+
+        # Discovery policy: odm for SAN boot disks, file for data-only disks
+        - name: Read disc_policy of the iSCSI protocol device(s).
+          ansible.builtin.command: "lsattr -El {{ item }} -a disc_policy -F value"
+          register: aix_disc_policy
+          changed_when: false
+          failed_when: false
+          loop: "{{ aix_iscsi_devices }}"
+
+        - name: Warn when disc_policy does not match the disk type.
+          ansible.builtin.debug:
+            msg: >-
+              {{ item.item }} on {{ inventory_hostname }} has disc_policy='{{ item.stdout | default('') | trim }}'
+              (rc={{ item.rc }}), expected '{{ aix_expected_disc_policy }}' for a
+              {{ 'SAN boot disk' if aix_disk_type == 'san_boot' else 'data-only disk' }}.
+              Fix with: chdev -l {{ item.item }} -a disc_policy={{ aix_expected_disc_policy }}
+          loop: "{{ aix_disc_policy.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: (item.stdout | default('') | trim | lower) != aix_expected_disc_policy
+
+        # Data-only disk: targets are read from /etc/iscsi/targets
+        - name: Check /etc/iscsi/targets.
+          when: aix_disk_type == 'data_only'
+          block:
+
+            # Read configured iSCSI targets on AIX
+            - name: Read iSCSI targets configuration file on AIX.
+              ansible.builtin.command: cat /etc/iscsi/targets
+              register: aix_iscsi_targets
+              changed_when: false
+              failed_when: false
+
+            # Check if target IPs exist in /etc/iscsi/targets
+            - name: Warn about target IPs missing in /etc/iscsi/targets.
+              ansible.builtin.debug:
+                msg: >-
+                  {{ item }} is not present in /etc/iscsi/targets on {{ inventory_hostname }}.
+                  Add '<ip> 3260 <target iqn>' for it, otherwise AIX will not log in to this portal.
+              loop: "{{ iscsi_ip_list }}"
+              when: aix_iscsi_targets.stdout_lines | default([]) | select('search', '^\s*' ~ (item | regex_escape) ~ '\s') | list | length == 0
+
+        # SAN boot disk: targets are read from the ODM
+        - name: Check lsiscsi (ODM).
+          when: aix_disk_type == 'san_boot'
+          block:
+
+            # Read iSCSI targets known to the ODM
+            - name: Read iSCSI targets from ODM using lsiscsi on AIX.
+              ansible.builtin.command: lsiscsi
+              register: aix_lsiscsi
+              changed_when: false
+              failed_when: false
+
+            # A SAN boot disk cannot work without targets in the ODM, so fail.
+            - name: Fail when lsiscsi returns no targets for a SAN boot disk.
+              ansible.builtin.fail:
+                msg: >-
+                  lsiscsi returned no iSCSI targets on {{ inventory_hostname }} (rc={{ aix_lsiscsi.rc | default('n/a') }},
+                  stderr={{ aix_lsiscsi.stderr | default(aix_lsiscsi.msg | default('')) }}).
+                  The disk is a SAN boot disk, so SAN boot will not work without iSCSI targets in the ODM.
+                  Check the iscsiN device state, disc_policy (expected odm) and the targets configured for it.
+              when: aix_lsiscsi.stdout_lines | default([]) | select | list | length == 0
+
+            # FlashSystem target IPs that are present in the lsiscsi output
+            - name: Find FlashSystem target IPs present in lsiscsi output.
+              ansible.builtin.set_fact:
+                aix_lsiscsi_ips_found: >-
+                  {{ iscsi_ip_list
+                     | select('in', aix_lsiscsi.stdout_lines | default([]) | join(' ')
+                                    | regex_findall('[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'))
+                     | list }}
+
+            # None of the FlashSystem target IPs is in the ODM, so SAN boot cannot use this FlashSystem.
+            - name: Fail when no FlashSystem target IP is present in lsiscsi output for a SAN boot disk.
+              ansible.builtin.fail:
+                msg: >-
+                  None of the FlashSystem target IPs ({{ iscsi_ip_list | join(', ') }}) is present in the lsiscsi output
+                  on {{ inventory_hostname }}. The disk is a SAN boot disk, so SAN boot will not work without
+                  FlashSystem iSCSI targets in the ODM. lsiscsi output: {{ aix_lsiscsi.stdout_lines | join(' | ') }}
+              when:
+                - iscsi_ip_list | length > 0
+                - aix_lsiscsi_ips_found | length == 0
+
+            # Some, but not all, FlashSystem target IPs are present
+            - name: Warn about FlashSystem target IPs missing in lsiscsi output.
+              ansible.builtin.debug:
+                msg: >-
+                  {{ item }} (FlashSystem target portal) is not present in lsiscsi output on {{ inventory_hostname }}.
+                  ODM is not updated for this portal.
+              loop: "{{ iscsi_ip_list | difference(aix_lsiscsi_ips_found) }}"
+
+        # Run cfgmgr to discover and log in to iSCSI targets
+        - name: Discover and login iSCSI targets on AIX.
+          ansible.builtin.command: cfgmgr -l {{ item }}
+          register: iscsi_results
+          changed_when: false
+          ignore_errors: true
+          loop: "{{ aix_iscsi_devices }}"
+
+        # Display iSCSI discovery results
+        - name: Show iSCSI discovery results
+          ansible.builtin.debug:
+            msg: |
+              RC: {{ item.rc }}
+              Stdout: {{ item.stdout }}
+              Stderr: {{ item.stderr }}
+          loop: "{{ iscsi_results.results }}"
+          loop_control:
+            label: "{{ item.item }}"
 
     - name: Other OS tasks
       when: system_info.ansible_facts.ansible_system == "Other OS"

@@ -1,0 +1,455 @@
+---
+# Discover and connect NVMe subsystems on ESXi hosts.
+# Discover, connect and verify steps are shared and driven by connection_type.
+- name: Load VMD Output from File on Localhost
+  hosts: localhost
+  gather_facts: false
+  tasks:
+
+    - name: Validate connection_type
+      ansible.builtin.assert:
+        that: connection_type in ['nvme_fc', 'nvme_tcp']
+        fail_msg: "connection_type must be 'nvme_fc' or 'nvme_tcp'"
+
+    - name: Read data provided by host_identification.yml playbook from file.
+      ansible.builtin.slurp:
+        src: "{{ file_name }}/matched_hosts.json"
+      register: vmd_host_matched_list
+
+    - name: Parse Output to read content.
+      ansible.builtin.set_fact:
+        host_matched_list_processed: "{{ vmd_host_matched_list['content'] | b64decode | from_json }}"
+
+    - name: Filter matched hosts for the requested connection_type
+      ansible.builtin.set_fact:
+        nvme_hosts: "{{ host_matched_list_processed | selectattr('connection', 'equalto', connection_type) | list }}"
+
+    - name: Build NVMe host list and mapping between inventory_hostname and host data
+      ansible.builtin.set_fact:
+        nvme_host_list: "{{ nvme_hosts | map(attribute='inventory_hostname') | list }}"
+        inv_nvme_map: "{{ dict(nvme_hosts | map(attribute='inventory_hostname') | zip(nvme_hosts)) }}"
+
+        # ===============================
+        # nvme_host_list / inv_nvme_map
+        # ===============================
+        #
+        # nvme_host_list: ["esxi1"]
+        #
+        # inv_nvme_map:
+        # {
+        #   "esxi1": {
+        #     "connection": "nvme_tcp",
+        #     "host_type": "VMkernel",
+        #     "inventory_hostname": "esxi1",
+        #     "nvme_host_name": "tcp-nvmehost1",
+        #     "nvme_tcp_adapters": ["vmhba68"],
+        #     "nvme_tcp_ips": ["x.x.x.x", "x.x.x.x"]
+        #   }
+        # }
+
+- name: Discover and connect NVMe subsystems on ESXi hosts
+  hosts: "{{ hostvars['localhost'].nvme_host_list | default([]) }}"
+  serial: 1
+  tasks:
+
+    - name: Gather facts for all hosts
+      ansible.builtin.setup:
+      register: system_info
+
+    # ESXi tasks
+    - name: ESXi NVMe discovery and connect
+      when: system_info.ansible_facts.ansible_system == "VMkernel"
+      block:
+
+        - name: Get NVMe host data from FlashSystem
+          ansible.builtin.set_fact:
+            nvme_host_data: "{{ hostvars['localhost'].inv_nvme_map[inventory_hostname] }}"
+
+            # ===============================
+            # nvme_host_data (NVMe-FC)
+            # ===============================
+            #
+            # {
+            #   "connection": "nvme_fc",
+            #   "host_type": "VMkernel",
+            #   "inventory_hostname": "esxi1",
+            #   "nvme_fc_adapters": ["vmhba66"],
+            #   "nvme_fc_target_port_map": {
+            #     "0x50050768120047CC": ["0x50050768121948BB", "0x50050768121A48BB"],
+            #     "0x50050768120047BB": ["0x50050768121948BC"]
+            #   },
+            #   "nvme_host_name": "fc-nvmehost1"
+            # }
+
+        # Adapter: inventory variable (ansible_nvme_fc_adapter / ansible_nvme_tcp_adapter) or FlashSystem data
+        - name: Resolve NVMe adapter
+          ansible.builtin.set_fact:
+            nvme_adapter: >-
+              {{
+                hostvars[inventory_hostname]['ansible_' ~ connection_type ~ '_adapter'] | default('', true)
+                or nvme_host_data[connection_type ~ '_adapters'][0]
+              }}
+
+          # ===============================
+          # nvme_adapter
+          # ===============================
+          #
+          # nvme_adapter: "vmhba68"   (NVMe-FC)
+          # nvme_adapter: "vmhba69"   (NVMe-TCP)
+
+        - name: Build NVMe-FC discovery targets
+          when: connection_type == 'nvme_fc'
+          block:
+
+            # inventory variable (ansible_nvme_fc_target_port_map) or Flashsystem data
+            - name: Resolve NVMe-FC target port map
+              ansible.builtin.set_fact:
+                nvme_fc_target_port_map: >-
+                  {{
+                    hostvars[inventory_hostname].ansible_nvme_fc_target_port_map | default('', true)
+                    or nvme_host_data.nvme_fc_target_port_map | default({})
+                  }}
+
+              # ===============================
+              # nvme_fc_target_port_map
+              # ===============================
+              #
+              # Format: { wwnn: [wwpn, wwpn, ...] }
+              #
+              # {
+              #   "0x50050768120047CC": ["0x50050768121948BB", "0x50050768121A48BB"],
+              #   "0x500507681200DD": ["0x500507681219C7BC"]
+              # }
+
+            - name: Create WWNN/WWPN discovery targets from target port map
+              ansible.builtin.set_fact:
+                nvme_targets: >-
+                  {%- set result = [] -%}
+                  {%- for wwnn, wwpns in nvme_fc_target_port_map.items() -%}
+                    {%- for wwpn in wwpns -%}
+                      {%- set _ = result.append({'args': '-W ' ~ wwnn ~ ' -w ' ~ wwpn, 'label': wwnn ~ ':' ~ wwpn, 'wwnn': wwnn, 'wwpn': wwpn}) -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+              # ===============================
+              # nvme_targets (NVMe-FC)
+              # ===============================
+              #
+              # [
+              #   {
+              #     "args":  "-W 0x50050768120048BB -w 0x50050768121948BB",
+              #     "label": "0x50050768120048BB:0x50050768121948BB",
+              #     "wwnn":  "0x50050768120048BB",
+              #     "wwpn":  "0x50050768121948BB"
+              #   },
+              #   {
+              #     "args":  "-W 0x50050768120048BB -w 0x50050768121A48BB",
+              #     "label": "0x50050768120048BB:0x50050768121A48BB",
+              #     "wwnn":  "0x50050768120048BB",
+              #     "wwpn":  "0x50050768121A48BB"
+              #   }
+              # ]
+
+        - name: Build NVMe-TCP discovery targets
+          when: connection_type == 'nvme_tcp'
+          block:
+
+            # inventory variable (ansible_nvme_tcp_ips) or Flashsystem data
+            # inventory variable (ansible_nvme_tcp_port) or 4420 default
+            - name: Resolve NVMe-TCP target IPs and port
+              ansible.builtin.set_fact:
+                nvme_tcp_ips: >-
+                  {{
+                    hostvars[inventory_hostname].ansible_nvme_tcp_ips | default('', true)
+                    or nvme_host_data.nvme_tcp_ips | default([])
+                  }}
+                nvme_tcp_port: "{{ hostvars[inventory_hostname].ansible_nvme_tcp_port | default('4420', true) }}"
+
+                # ===============================
+                # nvme_tcp_ips / nvme_tcp_port
+                # ===============================
+                #
+                # nvme_tcp_ips:  ["x.x.x.x", "x.x.x.x"]
+                # nvme_tcp_port: "4420"
+
+            - name: Create discovery targets from target IPs
+              ansible.builtin.set_fact:
+                nvme_targets: >-
+                  {%- set result = [] -%}
+                  {%- for ip in nvme_tcp_ips -%}
+                    {%- set _ = result.append({'args': '-i ' ~ ip ~ ' -p ' ~ nvme_tcp_port, 'label': ip}) -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+              # ===============================
+              # nvme_targets (NVMe-TCP)
+              # ===============================
+              #
+              # [
+              #   {"args": "-i 192.168.27.x -p 4420", "label": "192.168.27.x"},
+              #   {"args": "-i 192.168.27.x -p 4420", "label": "192.168.27.x"}
+              # ]
+
+        - name: Display resolved NVMe parameters
+          ansible.builtin.debug:
+            msg:
+              - "Connection type: {{ connection_type }}"
+              - "Adapter: {{ nvme_adapter }}"
+              - "Targets: {{ nvme_targets | map(attribute='label') | list }}"
+
+        # discover nvme subsystems
+        - name: Discover NVMe subsystems for each target (fault-tolerant)
+          ansible.builtin.shell: |
+            esxcli nvme fabrics discover -a {{ nvme_adapter }} {{ item.args }}
+          register: nvme_discover_result
+          changed_when: false
+          failed_when: false
+          loop: "{{ nvme_targets }}"
+          loop_control:
+            label: "Adapter: {{ nvme_adapter }}, Target: {{ item.label }}"
+          when: nvme_targets | length > 0
+
+          # ===============================
+          # nvme_discover_result.results[].stdout
+          # ===============================
+          #
+          # NVMe-FC
+          # Transport Type  ...  Transport Address                            ...  Subsystem NQN                                   Connected
+          # --------------  ...  -------------------------------------------  ...  ----------------------------------------------  ---------
+          # FC              ...  nn-0x50050768120047bb:pn-0x50050768121947bb  ...  nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76      false
+          #
+          # NVMe-TCP
+          # Transport Type  ...  Transport Address  Transport Service ID  Subsystem NQN                                   Connected
+          # --------------  ...  -----------------  --------------------  ----------------------------------------------  ---------
+          # TCP             ...  192.168.27.123     4420                  nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76      false
+          # TCP             ...  192.168.27.124     4420                  nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76      false
+
+
+        - name: Display discovery results
+          ansible.builtin.debug:
+            msg: |
+              Adapter: {{ nvme_adapter }}
+              Target:  {{ item.item.label }}
+              RC:      {{ item.rc }}
+              stdout:
+              {{ item.stdout }}
+              stderr:  {{ item.stderr | default('') }}
+          loop: "{{ nvme_discover_result.results | default([]) }}"
+          loop_control:
+            label: "Target: {{ item.item.label }}"
+
+        # Build connect list
+        - name: Build connect list
+          ansible.builtin.set_fact:
+            nvme_connect_list: >-
+              {%- set pairs = [] -%}
+              {%- for r in nvme_discover_result.results | default([]) if r.rc | default(1) == 0 -%}
+                {%- for nqn in r.stdout | regex_findall('nqn\.[^\s]+') | unique -%}
+                  {%- set _ = pairs.append({'target': r.item, 'nqn': nqn}) -%}
+                {%- endfor -%}
+              {%- endfor -%}
+              {{ pairs }}
+
+          # ===============================
+          # nvme_connect_list
+          # ===============================
+          # NVME-FC
+          # [
+          #   {
+          #     "nqn": "nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76",
+          #     "target": {
+          #       "args":  "-W 0x50050768120047BB -w 0x50050768121947BB",
+          #       "label": "0x50050768120047BB:0x50050768121947BB",
+          #       "wwnn":  "0x50050768120047BB",
+          #       "wwpn":  "0x50050768121947BB"
+          #     }
+          #   }
+          # ]
+          #
+          # NVMe-TCP
+          # [
+          #   {
+          #     "nqn": "nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76",
+          #     "target": {
+          #       "args":  "-i 192.168.27.123 -p 4420",
+          #       "label": "192.168.27.123"
+          #     }
+          #   }
+          # ]
+
+        - name: Display NVMe connect list
+          ansible.builtin.debug:
+            msg: "{{ nvme_connect_list }}"
+
+        # Connect nvme subsystems
+        - name: Connect to NVMe subsystems
+          ansible.builtin.shell: |
+            esxcli nvme fabrics connect -a {{ nvme_adapter }} {{ item.target.args }} -s {{ item.nqn }}
+          register: nvme_connect_result
+          changed_when: false
+          failed_when: false
+          loop: "{{ nvme_connect_list }}"
+          loop_control:
+            label: "Adapter: {{ nvme_adapter }}, Target: {{ item.target.label }}, NQN: {{ item.nqn }}"
+
+        - name: Display connection results
+          ansible.builtin.debug:
+            msg: |
+              Adapter: {{ nvme_adapter }}
+              Target:  {{ item.item.target.label }}
+              NQN:     {{ item.item.nqn }}
+              RC:      {{ item.rc }}
+              stdout:  {{ item.stdout }}
+              stderr:  {{ item.stderr | default('') }}
+          loop: "{{ nvme_connect_result.results | default([]) }}"
+          loop_control:
+            label: "Target: {{ item.item.target.label }}"
+
+        - name: Verify NVMe connections
+          ansible.builtin.shell: |
+            esxcli nvme controller list
+          register: nvme_controllers
+          changed_when: false
+          failed_when: false
+
+          # ===============================
+          # nvme_controllers.stdout (NVMe-FC)
+          # ===============================
+          #
+          # Name                                                                                      Controller Number  ...  Is Online  ...
+          # ----------------------------------------------------------------------------------------  -----------------  ...  ---------  ...
+          # nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76#vmhba66#50050768120047bb:50050768121947bb                402  ...       true  ...
+          # nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76#vmhba66#50050768120047bb:50050768121a47bb                403  ...       true  ...
+
+        - name: Display connected NVMe controllers
+          ansible.builtin.debug:
+            msg: "{{ nvme_controllers.stdout }}"
+
+        # Controller name format: <subsystem_nqn>#<adapter>#<target>
+        #   NVMe-FC : <target> = <wwnn>:<wwpn> (lowercase, no 0x)
+        #   NVMe-TCP: <target> = <ip>:<port>
+        - name: Build expected controller names for the attempted connections
+          ansible.builtin.set_fact:
+            nvme_expected_ctrls: >-
+              {%- set result = [] -%}
+              {%- for item in nvme_connect_list -%}
+                {%- if connection_type == 'nvme_fc' -%}
+                  {%- set target_id = (item.target.wwnn | lower | replace('0x', '')) ~ ':' ~ (item.target.wwpn | lower | replace('0x', '')) -%}
+                {%- else -%}
+                  {%- set target_id = item.target.label ~ ':' ~ nvme_tcp_port -%}
+                {%- endif -%}
+                {%- set _ = result.append({'name': item.nqn ~ '#' ~ nvme_adapter ~ '#' ~ target_id, 'label': item.target.label ~ ' (' ~ item.nqn ~ ')'}) -%}
+              {%- endfor -%}
+              {{ result }}
+
+          # ===============================
+          # nvme_expected_ctrls
+          # ===============================
+          #
+          # NVMe-FC:
+          # [
+          #   {
+          #     "name":  "nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76#vmhba66#50050768120047bb:50050768121947bb",
+          #     "label": "0x50050768120047BB:0x50050768121947BB (nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76)"
+          #   }
+          # ]
+          #
+          # NVMe-TCP:
+          # [
+          #   {
+          #     "name":  "nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76#vmhba68#192.168.27.123:4420",
+          #     "label": "192.168.27.123 (nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76)"
+          #   }
+          # ]
+
+        # Map each attempted connect to its controller and online state.
+        # Offline/missing controllers are not fatal here
+        - name: Check controllers created for the attempted connections
+          ansible.builtin.set_fact:
+            nvme_ctrl_state: >-
+              {%- set ctrls = {} -%}
+              {%- for line in nvme_controllers.stdout_lines[2:] -%}
+                {%- set f = line.split() -%}
+                {%- if f | length > 4 -%}
+                  {%- set _ = ctrls.update({f[0]: f[4] | lower}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set res = {'present': [], 'offline': [], 'missing': []} -%}
+              {%- for ctrl in nvme_expected_ctrls -%}
+                {%- if ctrl.name in ctrls -%}
+                  {%- set _ = res.present.append(ctrl.label) -%}
+                  {%- if ctrls[ctrl.name] != 'true' -%}
+                    {%- set _ = res.offline.append(ctrl.label) -%}
+                  {%- endif -%}
+                {%- else -%}
+                  {%- set _ = res.missing.append(ctrl.label) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ res }}
+
+          # ===============================
+          # nvme_ctrl_state
+          # ===============================
+          #
+          # {
+          #   "present": [
+          #     "0x50050768120047BB:0x50050768121947BB (nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76)",
+          #     "0x50050768120047BB:0x50050768121A47BB (nqn.1986-03.com.ibm:nvme:2145.00000204AA206B76)"
+          #   ],
+          #   "offline": [],
+          #   "missing": []
+          # }
+
+        # Warning for offline or missing controllers
+        - name: Warn about offline or missing NVMe controllers
+          ansible.builtin.debug:
+            msg: |
+              WARNING: Not all connected {{ connection_type }} paths are online (partition discovery status will decide readiness).
+              Offline controllers: {{ nvme_ctrl_state.offline }}
+              Controllers not found: {{ nvme_ctrl_state.missing }}
+          when: nvme_ctrl_state.offline | length > 0 or nvme_ctrl_state.missing | length > 0
+
+        - name: Assert NVMe controller is present after connect
+          ansible.builtin.assert:
+            that: >-
+              (nvme_connect_list | length > 0
+              and nvme_ctrl_state.present | length > 0)
+              or (nvme_connect_list | length == 0
+              and nvme_controllers.stdout_lines | length > 1)
+            fail_msg: "No {{ connection_type }} controllers found for the connected subsystems — check adapter, target addresses, and zoning/network"
+            success_msg: "{{ connection_type }} controllers confirmed present"
+
+        - name: List NVMe namespaces
+          ansible.builtin.shell: |
+            esxcli nvme namespace list
+          register: nvme_namespaces
+          changed_when: false
+          failed_when: false
+
+          # ===============================
+          # nvme_namespaces.stdout (sample output)
+          # ===============================
+          #
+          # Every row is one path (controller) to a namespace. The same EUI
+          # listed against several controllers means that namespace has
+          # several paths.
+          #
+          # Name                                  Controller Number  Namespace ID  Block Size  Capacity in MB
+          # ------------------------------------  -----------------  ------------  ----------  --------------
+          # eui.d00000000000000700507608129a81ac                392             1         512          102400
+          # eui.d00000000000000800507608129a81ac                392             2         512           51200
+          # eui.d00000000000000700507608129a81ac                394             1         512          102400
+          # eui.d00000000000000800507608129a81ac                394             2         512           51200
+
+        - name: Display NVMe namespaces
+          ansible.builtin.debug:
+            msg: "{{ nvme_namespaces.stdout }}"
+
+    - name: Other OS tasks
+      when: system_info.ansible_facts.ansible_system == "Other OS"
+      block:
+        - name: Define task
+          ansible.builtin.debug:
+            msg: Write your code block here
+          # Please add OS specific tasks to discover and connect NVMe subsystems, refer to the ESXi block above

@@ -13,7 +13,7 @@ import pytest
 import json
 from mock import patch
 from ansible.module_utils import basic
-from ansible.module_utils.common.text.converters import to_bytes
+from ansible.module_utils._text import to_bytes
 from ansible_collections.ibm.storage_virtualize.plugins.module_utils.ibm_svc_utils import IBMSVCRestApi
 from ansible_collections.ibm.storage_virtualize.plugins.modules.ibm_sv_manage_snapshotpolicy import IBMSVCSnapshotPolicy
 import contextlib
@@ -445,6 +445,381 @@ class TestIBMSVCSnapshotPolicy(unittest.TestCase):
             args, kwargs = svc_run_command_mock.call_args
             # svc_run_command(cmd, cmdopts, cmdargs) - cmdargs is passed as keyword argument
             self.assertEqual(kwargs['cmdargs'][0], '058C1215-9786-5C3E-9D17-4E82B6F0A3C5')
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_parameter_validation_1(self, svc_authorize_mock):
+        """
+        Parameter old_name is invalid with partition draftpartition
+        """
+        # 1. partition is invalid with old_name
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy1',
+            'old_name': 'policy0',
+            'partition': 'part0',
+            'state': 'present'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVCSnapshotPolicy()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("Parameters ['partition'] not supported while renaming a snapshot policy.", exc.value.args[0]['msg'])
+
+        # 2. draftpartition is invalid with old_name
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy1',
+            'old_name': 'policy0',
+            'draftpartition': 'part0_draft',
+            'state': 'present'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVCSnapshotPolicy()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("Parameters ['draftpartition'] not supported while renaming a snapshot policy.", exc.value.args[0]['msg'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_parameter_validation_2(self, svc_authorize_mock):
+        """
+        Parameters partition / draftpartition are invalid when state is suspend/resume
+        """
+        # state=suspend with partition
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'partition': 'part0',
+            'state': 'suspend'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVCSnapshotPolicy()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("Parameters [partition] / [draftpartition] are invalid when state is suspend.", exc.value.args[0]['msg'])
+
+        # state=resume with draftpartition
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'draftpartition': 'part0_draft',
+            'state': 'resume'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVCSnapshotPolicy()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("Parameters [partition] / [draftpartition] are invalid when state is resume.", exc.value.args[0]['msg'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_parameter_validation_3(self, svc_authorize_mock, svc_obj_info_mock):
+        """
+        Parameter draftpartition requires state=present and an existing policy
+        """
+        # 1. draftpartition is invalid with state=absent
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'draftpartition': 'part0_draft',
+            'state': 'absent'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVCSnapshotPolicy()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("draftpartition should not be passed when state=absent", exc.value.args[0]['msg'])
+
+        # 2. draftpartition requires an existing policy. When creating (policy doesn't exist), it fails.
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'draftpartition': 'part0_draft',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lspartition':
+                    return [{'name': 'part0_draft', 'id': '0', 'uuid': '123'}]
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+
+            sp = IBMSVCSnapshotPolicy()
+            with pytest.raises(AnsibleFailJson) as exc:
+                sp.apply()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn("Parameter [draftpartition] is not supported while creating a snapshot policy.", exc.value.args[0]['msg'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_create_flow_with_partition(self, svc_authorize_mock, svc_run_command_mock, svc_obj_info_mock):
+        # partition given as UUID is passed as-is to mksnapshotpolicy
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'partition': '058C1215-9786-5C3E-AC19-5E73D2F8B640',
+            'backupunit': 'day',
+            'backupinterval': '1',
+            'backupstarttime': '2102281800',
+            'retentiondays': '10',
+            'state': 'present'
+        }):
+            svc_obj_info_mock.return_value = None  # Policy doesn't exist
+            svc_run_command_mock.return_value = {}
+
+            sp = IBMSVCSnapshotPolicy()
+            with pytest.raises(AnsibleExitJson) as exc:
+                sp.apply()
+            self.assertTrue(exc.value.args[0]['changed'])
+            args, kwargs = svc_run_command_mock.call_args
+            self.assertEqual(args[0], 'mksnapshotpolicy')
+            self.assertEqual(args[1]['partition'], '058C1215-9786-5C3E-AC19-5E73D2F8B640')
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_update_flow_draftpartition_updated(self, svc_authorize_mock, svc_run_command_mock, svc_obj_info_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'draftpartition': '058C1215-9786-5C3E-AC19-5E73D2F8B640',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lssnapshotpolicy':
+                    return {
+                        "policy_id": "3",
+                        "policy_name": "policy0",
+                        "partition_name": "part0",
+                        "draft_partition_name": "old_draft"
+                    }
+                if cmd == 'lssnapshotschedule':
+                    return {
+                        "backup_unit": "day",
+                        "backup_interval": "1",
+                        "backup_start_time": "210228180000",
+                        "retention_days": "10"
+                    }
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+            svc_run_command_mock.return_value = {}
+
+            sp = IBMSVCSnapshotPolicy()
+            sp.backupunit = 'day'
+            sp.backupinterval = '1'
+            sp.backupstarttime = '2102281800'
+            sp.retentiondays = '10'
+
+            with pytest.raises(AnsibleExitJson) as exc:
+                sp.apply()
+            self.assertTrue(exc.value.args[0]['changed'])
+            args, kwargs = svc_run_command_mock.call_args
+            self.assertEqual(args[1]['draftpartition'], '058C1215-9786-5C3E-AC19-5E73D2F8B640')
+            self.assertEqual(args[0], 'chsnapshotpolicy')
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_update_flow_draftpartition_no_change_when_matching(self, svc_authorize_mock, svc_run_command_mock, svc_obj_info_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'draftpartition': 'part0_draft',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lspartition':
+                    return [{'name': 'part0_draft', 'uuid': 'draft_uuid'}]
+                if cmd == 'lssnapshotpolicy':
+                    return {
+                        "policy_id": "3",
+                        "policy_name": "policy0",
+                        "partition_name": "part0",
+                        "draft_partition_name": "part0_draft"
+                    }
+                if cmd == 'lssnapshotschedule':
+                    return {
+                        "backup_unit": "day",
+                        "backup_interval": "1",
+                        "backup_start_time": "210228180000",
+                        "retention_days": "10"
+                    }
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+
+            sp = IBMSVCSnapshotPolicy()
+            sp.backupunit = 'day'
+            sp.backupinterval = '1'
+            sp.backupstarttime = '2102281800'
+            sp.retentiondays = '10'
+
+            with pytest.raises(AnsibleExitJson) as exc:
+                sp.apply()
+            self.assertFalse(exc.value.args[0]['changed'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_update_flow_draftpartition_no_change_when_published(self, svc_authorize_mock, svc_run_command_mock, svc_obj_info_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'draftpartition': 'part0',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lspartition':
+                    return [{'name': 'part0', 'uuid': 'part0_uuid'}]
+                if cmd == 'lssnapshotpolicy':
+                    return {
+                        "policy_id": "3",
+                        "policy_name": "policy0",
+                        "partition_name": "part0",
+                        "draft_partition_name": ""
+                    }
+                if cmd == 'lssnapshotschedule':
+                    return {
+                        "backup_unit": "day",
+                        "backup_interval": "1",
+                        "backup_start_time": "210228180000",
+                        "retention_days": "10"
+                    }
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+
+            sp = IBMSVCSnapshotPolicy()
+            sp.backupunit = 'day'
+            sp.backupinterval = '1'
+            sp.backupstarttime = '2102281800'
+            sp.retentiondays = '10'
+
+            with pytest.raises(AnsibleExitJson) as exc:
+                sp.apply()
+            self.assertFalse(exc.value.args[0]['changed'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_idempotency_scope_mismatch(self, svc_authorize_mock, svc_obj_info_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'partition': 'requested_part',
+            'backupunit': 'day',
+            'backupinterval': '1',
+            'backupstarttime': '2102281800',
+            'retentiondays': '10',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lspartition':
+                    return [{'name': 'requested_part'}]
+                if cmd == 'lssnapshotpolicy':
+                    return {
+                        "policy_id": "3",
+                        "policy_name": "policy0",
+                        "partition_name": "existing_different_part"
+                    }
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+
+            sp = IBMSVCSnapshotPolicy()
+            with pytest.raises(AnsibleFailJson) as exc:
+                sp.apply()
+            self.assertTrue(exc.value.args[0]['failed'])
+            self.assertIn(
+                "Scope mismatch: snapshot policy 'policy0' already exists under partition 'existing_different_part'. "
+                "You cannot move a policy between scopes.",
+                exc.value.args[0]['msg']
+            )
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_obj_info')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_idempotency_omitted_partition(self, svc_authorize_mock, svc_obj_info_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'policy0',
+            'backupunit': 'day',
+            'backupinterval': '1',
+            'backupstarttime': '2102281800',
+            'retentiondays': '10',
+            'state': 'present'
+        }):
+            def mock_svc_obj_info(cmd, cmdopts=None, cmdargs=None):
+                if cmd == 'lssnapshotpolicy':
+                    return {
+                        "policy_id": "3",
+                        "policy_name": "policy0",
+                        "partition_name": "existing_part"
+                    }
+                if cmd == 'lssnapshotschedule':
+                    return {
+                        "backup_unit": "day",
+                        "backup_interval": "1",
+                        "backup_start_time": "210228180000",
+                        "retention_days": "10"
+                    }
+                return None
+
+            svc_obj_info_mock.side_effect = mock_svc_obj_info
+
+            sp = IBMSVCSnapshotPolicy()
+            with pytest.raises(AnsibleExitJson) as exc:
+                sp.apply()
+            self.assertFalse(exc.value.args[0]['changed'])
+            self.assertIn("in partition existing_part already exists. No modifications done.", exc.value.args[0]['msg'])
 
 
 if __name__ == '__main__':

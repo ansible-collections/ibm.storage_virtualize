@@ -20,7 +20,7 @@ from ansible.module_utils.urls import open_url
 from urllib.parse import quote
 from urllib.error import HTTPError
 
-COLLECTION_VERSION = "3.5.0"
+COLLECTION_VERSION = "3.6.0"
 TIMEOUT = 600
 
 
