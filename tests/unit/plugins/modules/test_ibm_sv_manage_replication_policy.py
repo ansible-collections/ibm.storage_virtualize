@@ -401,6 +401,133 @@ class TestIBMSVReplicationPolicy(unittest.TestCase):
     @patch('ansible_collections.ibm.storage_virtualize.plugins.modules.'
            'ibm_sv_manage_replication_policy.IBMSVReplicationPolicy.is_replication_policy_present')
     @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi.svc_run_command')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_create_sync_dr_replication_policy(self,
+                                               svc_authorize_mock,
+                                               svc_run_command_mock,
+                                               rp_exists_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'rp0',
+            'topology': 'sync-dr',
+            'partition': 'ptn0',
+            'state': 'present'
+        }):
+            rp_exists_mock.return_value = {}
+            rp = IBMSVReplicationPolicy()
+
+            with pytest.raises(AnsibleExitJson) as exc:
+                rp.apply()
+            self.assertTrue(exc.value.args[0]['changed'])
+            args = svc_run_command_mock.call_args[0]
+            self.assertEqual(args[0], 'mkreplicationpolicy')
+            self.assertEqual(args[1]['topology'], 'sync-dr')
+            self.assertEqual(args[1]['partition'], 'ptn0')
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.modules.'
+           'ibm_sv_manage_replication_policy.IBMSVReplicationPolicy.is_replication_policy_present')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_create_sync_dr_replication_policy_idempotency(self,
+                                                           svc_authorize_mock,
+                                                           rp_exists_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'rp0',
+            'topology': 'sync-dr',
+            'partition': 'ptn0',
+            'state': 'present'
+        }):
+            rp_exists_mock.return_value = {
+                'id': 0,
+                'name': 'rp0',
+                'topology': 'sync-dr',
+                'partition_name': 'ptn0',
+                'rpo_alert': 0
+            }
+            rp = IBMSVReplicationPolicy()
+
+            with pytest.raises(AnsibleExitJson) as exc:
+                rp.apply()
+            self.assertFalse(exc.value.args[0]['changed'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.modules.'
+           'ibm_sv_manage_replication_policy.IBMSVReplicationPolicy.is_replication_policy_present')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_update_sync_dr_replication_policy(self,
+                                                       svc_authorize_mock,
+                                                       rp_exists_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'rp0',
+            'topology': 'sync-dr',
+            'partition': 'ptn1',
+            'state': 'present'
+        }):
+            rp_exists_mock.return_value = {
+                'id': 0,
+                'name': 'rp0',
+                'topology': 'sync-dr',
+                'partition_name': 'ptn0',
+                'rpo_alert': 0
+            }
+            rp = IBMSVReplicationPolicy()
+
+            with pytest.raises(AnsibleFailJson) as exc:
+                rp.apply()
+            self.assertIn('modification cannot be done', exc.value.args[0]['msg'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_sync_dr_missing_partition(self, svc_authorize_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'rp0',
+            'topology': 'sync-dr',
+            'state': 'present'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVReplicationPolicy()
+            self.assertIn("'partition' is required", exc.value.args[0]['msg'])
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
+           'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
+    def test_failure_sync_dr_invalid_parameters(self, svc_authorize_mock):
+        with set_module_args({
+            'clustername': 'clustername',
+            'domain': 'domain',
+            'username': 'username',
+            'password': 'password',
+            'name': 'rp0',
+            'topology': 'sync-dr',
+            'partition': 'ptn0',
+            'rpoalert': 60,
+            'location1system': 'cluster_A',
+            'state': 'present'
+        }):
+            with pytest.raises(AnsibleFailJson) as exc:
+                IBMSVReplicationPolicy()
+            self.assertEqual(exc.value.args[0]['msg'],
+                             "For topology 'sync-dr' these parameters are invalid: location1system, rpoalert")
+
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.modules.'
+           'ibm_sv_manage_replication_policy.IBMSVReplicationPolicy.is_replication_policy_present')
+    @patch('ansible_collections.ibm.storage_virtualize.plugins.module_utils.'
            'ibm_svc_utils.IBMSVCRestApi._svc_authorize')
     def test_failure_missing_parameter(self,
                                        svc_authorize_mock,
@@ -746,14 +873,13 @@ class TestIBMSVReplicationPolicy(unittest.TestCase):
                 'name': 'rp0',
                 'topology': 'async-dr',
                 'partition_name': 'ptn0',
-                'partition_uuid': '0D6A7840-1AD2-57D1-9E42-6FA8C31D7B25',
                 'rpo_alert': 60
             }
             # Mock svc_obj_info to return partition UUID when probe checks partition
             svc_obj_info_mock.return_value = {
                 'id': '2',
                 'name': 'ptn0',
-                'partition_uuid': '0D6A7840-1AD2-57D1-9E42-6FA8C31D7B25'
+                'uuid': '0D6A7840-1AD2-57D1-9E42-6FA8C31D7B25'
             }
             rp = IBMSVReplicationPolicy()
 

@@ -11,9 +11,27 @@
   serial: 1
   tasks:
 
+    - name: Add application server SSH host keys to known_hosts if missing
+      ansible.builtin.shell: |
+        ssh-keygen -F {{ hostvars[item].ansible_host | default(item) }} >/dev/null ||
+        ssh-keyscan -H {{ hostvars[item].ansible_host | default(item) }} >> ~/.ssh/known_hosts
+      loop: "{{ groups[hosts_name] | default([]) }}"
+      delegate_to: localhost
+      changed_when: false
+
       ####################################
       # Check for migration
       ####################################
+
+    - name: Fetch auth token for FlashSystem
+      ibm.storage_virtualize.ibm_svc_auth:
+        clustername: "{{ ansible_host }}"
+        username: "{{ ansible_user }}"
+        password: "{{ ansible_password }}"
+        log_path: "{{ logpath }}"
+      register: auth
+      no_log: true
+      when: "'flash_systems' in group_names"
 
     - name: Gather lspartition information from flashsystem.
       ibm.storage_virtualize.ibm_svcinfo_command:
@@ -47,8 +65,7 @@
           ibm.storage_virtualize.ibm_svc_info:
             gather_subset: "node"
             clustername: "{{ ansible_host }}"
-            username: "{{ ansible_user }}"
-            password: "{{ ansible_password }}"
+            token: "{{ auth.token }}"
           register: enclosure_serial_number
 
         - name: Set facts for getting data about migrating partition and enclosure serial no.
@@ -63,8 +80,7 @@
         - name: Gather lshost information from flashsystem.
           ibm.storage_virtualize.ibm_svc_info:
             clustername: "{{ ansible_host }}"
-            username: "{{ ansible_user }}"
-            password: "{{ ansible_password }}"
+            token: "{{ auth.token }}"
             log_path: "{{ logpath }}"
             gather_subset: "host"
             filtervalue: 'partition_name={{ partition_name }}'
@@ -75,8 +91,7 @@
           ibm.storage_virtualize.ibm_svc_info:
             gather_subset: "host"
             clustername: "{{ ansible_host }}"
-            username: "{{ ansible_user }}"
-            password: "{{ ansible_password }}"
+            token: "{{ auth.token }}"
             objectname: "{{ item.id }}"
             log_path: "{{ logpath }}"
           changed_when: false
@@ -123,18 +138,140 @@
           loop: "{{ shared_targetports_output.results }}"
           when: item.Host is not none and item.Host.nodes[0].iscsi_name is defined
 
+        - name: Gather lstargetportfc information from FlashSystem for NVMe-FC
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "targetportfc"
+            clustername: "{{ ansible_host }}"
+            token: "{{ auth.token }}"
+            filtervalue: "protocol=nvme:current_node_id>=1"
+            log_path: "{{ logpath }}"
+          register: targetportfc_info
+          changed_when: false
+
+        - name: Set NVMe-FC target ports
+          ansible.builtin.set_fact:
+            nvme_fc_target_ports: "{{ targetportfc_info.TargetPortFC | default([]) }}"
+
+        # filtervalue "protocol=nvme:current_node_id>=1" returns only NVMe target
+        # ports that are currently owned by a node. They are grouped by WWNN
+        # (one WWNN per node) so each node's WWPNs sit under its own key.
+        - name: Build NVMe-FC target port map (wwnn -> [wwpns])
+          ansible.builtin.set_fact:
+            nvme_fc_target_port_map: >-
+              {%- set result = {} -%}
+              {%- for port in nvme_fc_target_ports -%}
+                {%- set wwnn = '0x' + port.WWNN | upper -%}
+                {%- set wwpn = '0x' + port.WWPN | upper -%}
+                {%- if wwnn not in result -%}
+                  {%- set _ = result.update({wwnn: []}) -%}
+                {%- endif -%}
+                {%- set _ = result[wwnn].append(wwpn) -%}
+              {%- endfor -%}
+              {{ result }}
+          when: hostvars | dict2items | selectattr('value.ansible_nvme_fc_target_port_map', 'defined') | list | length == 0
+
+          # ===============================
+          # nvme_fc_target_port_map
+          # ===============================
+          #
+          # {
+          #   "0x50050768120047BB": ["0x50050768121947BB", "0x50050768121A47BB"],
+          #   "0x50050768120047BC": ["0x50050768121947BC"]
+          # }
+
+        - name: Print NVMe-FC target port map
+          ansible.builtin.debug:
+            msg: "NVMe-FC Target Port Map: {{ nvme_fc_target_port_map }}"
+          when: nvme_fc_target_port_map is defined
+
+        - name: Extract relevant NVMe-FC host data for the identified partition
+          ansible.builtin.set_fact:
+            extracted_hosts: >-
+              {{
+                extracted_hosts | combine({
+                  item.Host.id | int: {
+                    "inventory_hostname": inventory_hostname,
+                    "name": item.Host.name,
+                    "partition": item.Host.partition_name | default(""),
+                    "nqn": item.Host.nodes[0].nqn | default(""),
+                    "type": "nvme_fc",
+                    "nvme_fc_target_port_map": nvme_fc_target_port_map
+                  }
+                })
+              }}
+          loop: "{{ shared_targetports_output.results }}"
+          when:
+            - item.Host is not none
+            - item.Host.protocol | default('') == 'fcnvme'
+            - item.Host.nodes | default([]) | length > 0
+            - item.Host.nodes[0].nqn is defined
+
+          # ===============================
+          # extracted_hosts (NVMe-FC host)
+          # ===============================
+          #
+          # {
+          #   "1": {
+          #     "inventory_hostname": "fs1",
+          #     "name": "fc-nvmehost1",
+          #     "nqn": "nqn.2014-08.com.ibm:nvme:esxi-host01",
+          #     "partition": "Marvel_Partition",
+          #     "type": "nvme_fc",
+          #     "nvme_fc_target_port_map": {
+          #       "0x50050768120047BB": ["0x50050768121947BB", "0x50050768121A47BB"],
+          #       "0x50050768120047BC": ["0x50050768121947BC"]
+          #     }
+          #   }
+          # }
+
+        - name: Extract relevant NVMe-TCP host data for the identified partition
+          ansible.builtin.set_fact:
+            extracted_hosts: >-
+              {{
+                extracted_hosts | combine({
+                  item.Host.id | int: {
+                    "inventory_hostname": inventory_hostname,
+                    "name": item.Host.name,
+                    "partition": item.Host.partition_name | default(""),
+                    "nqn": item.Host.nodes[0].nqn | default(""),
+                    "type": "nvme_tcp",
+                    "portset_name": item.Host.portset_name
+                  }
+                })
+              }}
+          loop: "{{ shared_targetports_output.results }}"
+          when:
+            - item.Host is not none
+            - item.Host.protocol | default('') == 'tcpnvme'
+            - item.Host.nodes | default([]) | length > 0
+            - item.Host.nodes[0].nqn is defined
+
+          # ===============================
+          # extracted_hosts (NVMe-TCP host)
+          # ===============================
+          #
+          # {
+          #   "1": {
+          #     "inventory_hostname": "fs1",
+          #     "name": "tcp-nvmehost1",
+          #     "nqn": "nqn.2014-08.com.vmware:nvme:esxi-host02",
+          #     "partition": "New_Partition",
+          #     "portset_name": "tcp_portset",
+          #     "type": "nvme_tcp"
+          #   }
+          # }
+
         - name: Gather lsportset information from flashsystem.
           ibm.storage_virtualize.ibm_svc_info:
             gather_subset: "portset"
             clustername: "{{ ansible_host }}"
-            username: "{{ ansible_user }}"
-            password: "{{ ansible_password }}"
+            token: "{{ auth.token }}"
             objectname: "{{ item.value.portset_name }}"
             log_path: "{{ logpath }}"
           changed_when: false
           register: portset_info
           loop: "{{ extracted_hosts | dict2items }}"
-          when: item.value.type == 'iscsi'
+          when: item.value.type == 'iscsi' or item.value.type == 'nvme_tcp'
 
         - name: Build host entries for extracted_hosts
           ansible.builtin.set_fact:
@@ -162,7 +299,7 @@
             extracted_hosts: "{{ extracted_hosts_tmp | default([]) | combine }}"
 
         - name: Process extracted host data if not empty.
-          when: extracted_hosts != []
+          when: extracted_hosts != {}
           block:
 
             - name: Gather lsip information from flashsystem.
@@ -178,13 +315,13 @@
               ansible.builtin.set_fact:
                 ip_info_parsed: "{{ ip_info.stdout | from_json }}"
 
-            - name: Add iscsi_ips to extracted_hosts
+            - name: Add iscsi_ips and nvme_tcp_ips to extracted_hosts
               ansible.builtin.set_fact:
                 extracted_hosts: >-
                   {%- set updated_hosts = {} -%}
                   {%- for key, host in extracted_hosts.items() -%}
                     {%- set _host = host.copy() -%}
-                    {%- if 'type' in _host and _host['type'] == 'iscsi' and 'portset_name' in _host -%}
+                    {%- if _host['type'] | default('') in ['iscsi', 'nvme_tcp'] and 'portset_name' in _host -%}
                       {%- set ips = [] -%}
                       {%- for ip in ip_info_parsed -%}
                         {%- if 'portset_name' in ip and
@@ -193,34 +330,45 @@
                           {%- set _ = ips.append(ip['IP_address']) -%}
                         {%- endif -%}
                       {%- endfor -%}
-                      {%- set _ = _host.update({'iscsi_ips': ips}) -%}
+                      {%- set _ = _host.update({ (_host['type'] ~ '_ips'): ips }) -%}
                     {%- endif -%}
                     {%- set _ = updated_hosts.update({ key: _host }) -%}
                   {%- endfor -%}
                   {{ updated_hosts }}
+              when:
+                - hostvars | dict2items | selectattr('value.ansible_nvme_tcp_ips', 'defined') | list | length == 0
+                - hostvars | dict2items | selectattr('value.ansible_iscsi_ips', 'defined') | list | length == 0
+
+              # ===============================
+              # extracted_hosts after adding IPs (NVMe-TCP host)
+              # ===============================
+              #
+              # For iscsi and nvme_tcp hosts, every IP from "lsip" whose portset
+              # matches the host's portset is added as <type>_ips.
+              #
+              # {
+              #   "1": {
+              #     "inventory_hostname": "fs1",
+              #     "name": "tcp-nvmehost1",
+              #     "nqn": "nqn.2014-08.com.vmware:nvme:esxi-host02",
+              #     "nvme_tcp_ips": ["192.168.27.123", "192.168.27.124"],
+              #     "partition": "New_Partition",
+              #     "portset_name": "tcp_portset",
+              #     "type": "nvme_tcp"
+              #   }
+              # }
 
             - name: Create path to save tmp
               ansible.builtin.set_fact:
                 file_path: "{{ temp_file_location }}/one_click_migration_{{ enclosure_serial_number_out }}"
 
-            - name: Ensure temporary folder exists
+            - name: Clean and recreate the temporary folder
               ansible.builtin.file:
                 path: "{{ file_path }}"
-                state: directory
+                state: "{{ item }}"
                 mode: '0755'
+              loop: [absent, directory]
               delegate_to: localhost
-
-            - name: Find all files in the temporary folder
-              ansible.builtin.find:
-                paths: "{{ file_path }}"
-              register: temp_files
-              delegate_to: localhost
-
-            - name: Remove all files in the temporary folder
-              ansible.builtin.file:
-                path: "{{ item.path }}"
-                state: absent
-              loop: "{{ temp_files.files }}"
 
             - name: Write extracted_hosts information to file.
               ansible.builtin.copy:
@@ -264,6 +412,7 @@
                 host_matched_hosts_type: "{{ host_matched_list_processed | map(attribute='host_type') | list }}"
                 is_windows_host: "{{ 'Win32NT' in (host_matched_list_processed | map(attribute='host_type') | list) }}"
                 is_esxi_host: "{{ 'VMkernel' in (host_matched_list_processed | map(attribute='host_type') | list) }}"
+                is_aix_host: "{{ 'AIX' in (host_matched_list_processed | map(attribute='host_type') | list) }}"
                 extracted_hosts_length: "{{ extracted_hosts.keys() | length }}"
 
             - name: Set single host flag for migration
@@ -294,6 +443,142 @@
                   ansible.builtin.debug:
                     msg: "Host assign to partition: {{ host_not_in_inventory }}"
 
+      ####################################
+      # AIX rescan stage interrupted
+      ####################################
+      # Re-apply the AIX rescan stage bootlist if the previous run was interrupted before updating it.
+
+    - name: Recover AIX bootlist for rescan stage if previous run was interrupted.
+      when:
+        - (extracted_hosts | default([]) | length) > 0
+        - is_aix_host | default(false) | bool
+        - >-
+          (lspartition_output
+          | selectattr('user_action_type', 'equalto', 'commit_or_rollback')
+          | selectattr('hosts_discovery_status', 'equalto', 'ready')
+          | list | length) > 0
+      block:
+
+        - name: Fetch FC target ports for Target system (AIX recovery).
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "targetportfc"
+            clustername: "{{ ansible_host }}"
+            token: "{{ auth.token }}"
+            log_path: "{{ logpath }}"
+          register: targetportfc_recovery
+
+        - name: Fetch node info for Target system (AIX recovery).
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "node"
+            clustername: "{{ ansible_host }}"
+            token: "{{ auth.token }}"
+            log_path: "{{ logpath }}"
+          register: node_info_recovery
+
+        - name: Build target ports data keyed by owning_node_id (AIX recovery).
+          ansible.builtin.set_fact:
+            targetports_output_recovery: >-
+              {%- set result = {} -%}
+              {%- set nodes = {} -%}
+              {%- for node in node_info_recovery.Node -%}
+                {%- set _ = nodes.update({node.id: node}) -%}
+              {%- endfor -%}
+              {%- for port in targetportfc_recovery.TargetPortFC -%}
+                {%- set nid = port.owning_node_id -%}
+                {%- if nid in nodes -%}
+                  {%- if nid not in result -%}
+                    {%- set _ = result.update({nid: {'name': nodes[nid].name, 'WWNN': nodes[nid].WWNN, 'iscsi_name': nodes[nid].iscsi_name, 'wwpns': []}}) -%}
+                  {%- endif -%}
+                  {%- set _ = result[nid]['wwpns'].append(port.WWPN | lower) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ result }}
+
+        - name: Write extracted data to vmd_output.json for AIX host actions playbook (AIX recovery).
+          delegate_to: localhost
+          ansible.builtin.copy:
+            content: "{{ targetports_output_recovery | to_nice_json }}"
+            dest: "{{ file_path }}/vmd_output.json"
+            mode: '0600'
+
+        - name: Call AIX host actions playbook for rescan stage (AIX recovery).
+          ansible.builtin.command:
+            cmd: "ansible-playbook aix_host_actions.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} stage=rescan'"
+          changed_when: false
+
+      ####################################
+      # AIX commit stage interrupted
+      ####################################
+      # Finish the AIX commit stage (bootlist + source path removal) if the previous run was interrupted before it.
+
+    - name: Recover interrupted AIX commit stage (no migration awaiting user input).
+      when: (lspartition_output | selectattr('migration_status', 'equalto', 'awaiting_user_input') | list | length) == 0
+      block:
+
+        - name: Fetch enclosure serial number (AIX commit recovery).
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "node"
+            clustername: "{{ ansible_host }}"
+            username: "{{ ansible_user }}"
+            password: "{{ ansible_password }}"
+            log_path: "{{ logpath }}"
+          register: recovery_enclosure_serial_number
+          changed_when: false
+
+        - name: Set path of data saved by the previous migration run.
+          ansible.builtin.set_fact:
+            recovery_file_path: "{{ temp_file_location }}/one_click_migration_{{ recovery_enclosure_serial_number.Node[0]['enclosure_serial_number'] }}"
+
+        - name: Check data saved by the previous migration run exists.
+          ansible.builtin.stat:
+            path: "{{ recovery_file_path }}/{{ item }}"
+          register: recovery_files_stat
+          loop:
+            - matched_hosts.json
+            - vmd_output.json
+          delegate_to: localhost
+
+        - name: Call AIX host actions playbook for commit stage only where it is still pending.
+          ansible.builtin.command:
+            cmd: "ansible-playbook aix_host_actions.yml -i {{ inventory_file }} -e 'file_name={{ recovery_file_path }} stage=commit only_if_pending=true'"
+          changed_when: false
+          when: (recovery_files_stat.results | map(attribute='stat.exists') | select | list | length) == 2
+
+      ####################################
+      # NVMe-TCP commit stage interrupted
+      ####################################
+      # Finish the NVMe-TCP source controller disconnect if the previous run was interrupted before it.
+
+    - name: Recover interrupted NVMe-TCP commit stage (no migration awaiting user input).
+      when: (lspartition_output | selectattr('migration_status', 'equalto', 'awaiting_user_input') | list | length) == 0
+      block:
+
+        - name: Fetch enclosure serial number (NVMe-TCP commit recovery).
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "node"
+            clustername: "{{ ansible_host }}"
+            username: "{{ ansible_user }}"
+            password: "{{ ansible_password }}"
+            log_path: "{{ logpath }}"
+          register: nvme_recovery_enclosure_serial_number
+          changed_when: false
+
+        - name: Set path of data saved by the previous migration run (NVMe-TCP commit recovery).
+          ansible.builtin.set_fact:
+            nvme_recovery_file_path: >-
+              {{ temp_file_location }}/one_click_migration_{{ nvme_recovery_enclosure_serial_number.Node[0]['enclosure_serial_number'] }}
+
+        - name: Check source host data saved by the previous migration run exists (NVMe-TCP commit recovery).
+          ansible.builtin.stat:
+            path: "{{ nvme_recovery_file_path }}/matched_hosts_source.json"
+          register: nvme_recovery_source_hosts_stat
+          delegate_to: localhost
+
+        - name: Call nvme_tcp_disconnect playbook to disconnect source NVMe-TCP controllers still connected (NVMe-TCP commit recovery).
+          ansible.builtin.command:
+            cmd: "ansible-playbook nvme_tcp_disconnect.yml -i {{ inventory_file }} -e 'file_name={{ nvme_recovery_file_path }}'"
+          changed_when: false
+          when: nvme_recovery_source_hosts_stat.stat.exists
 
       ####################################
       # Host rescan action
@@ -304,7 +589,7 @@
       block:
 
         - name: Check extracted_hosts is empty.
-          when: extracted_hosts != []
+          when: extracted_hosts != {}
           block:
 
             - name: Extract FC inventory hostname
@@ -315,17 +600,38 @@
               ansible.builtin.set_fact:
                 iscsi_hosts: "{{ host_matched_list_processed | selectattr('connection', 'equalto', 'iscsi') | map(attribute='inventory_hostname') | list }}"
 
-            - name: Call rescan playbook based on hosts discovery status.
+            - name: Extract NVMe-FC inventory hostname
+              ansible.builtin.set_fact:
+                nvme_fc_hosts: "{{ host_matched_list_processed | selectattr('connection', 'equalto', 'nvme_fc') | map(attribute='inventory_hostname') | list }}"
+
+            - name: Extract NVMe-TCP inventory hostname
+              ansible.builtin.set_fact:
+                nvme_tcp_hosts: >-
+                  {{ host_matched_list_processed | selectattr('connection', 'equalto', 'nvme_tcp')
+                  | map(attribute='inventory_hostname') | list }}
+
+            - name: Call rescan playbook for FC hosts based on hosts discovery status
               ansible.builtin.command:
                 cmd: "ansible-playbook rescan_multipath_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }}'"
               changed_when: false
               when: (lspartition_output | selectattr('hosts_discovery_status', 'equalto', 'need_rescan') | list | length) > 0 and fc_hosts | length != 0
 
-            - name: Call discovery playbook based on hosts discovery status.
+            - name: Call discovery playbook for iSCSI hosts based on hosts discovery status
               ansible.builtin.command:
                 cmd: "ansible-playbook discover_multipath_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} rescan_flag=no'"
               changed_when: false
               when: (lspartition_output | selectattr('hosts_discovery_status', 'equalto', 'need_rescan') | list | length) > 0 and iscsi_hosts | length != 0
+
+            - name: Call discovery playbook for NVMe hosts based on hosts discovery status
+              ansible.builtin.command:
+                cmd: "ansible-playbook discover_nvme_devices.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} connection_type={{ item.type }}'"
+              changed_when: false
+              loop:
+                - { type: nvme_fc, hosts: "{{ nvme_fc_hosts }}" }
+                - { type: nvme_tcp, hosts: "{{ nvme_tcp_hosts }}" }
+              loop_control:
+                label: "{{ item.type }}"
+              when: (lspartition_output | selectattr('hosts_discovery_status', 'equalto', 'need_rescan') | list | length) > 0 and item.hosts | length != 0
 
             - name: Waiting for IO to stabilize.
               ansible.builtin.wait_for:
@@ -378,7 +684,21 @@
                   ansible.builtin.import_tasks: test_and_rescan_hosts.yml
                   when: partition_in_progress_info_output_1['hosts_discovery_status'] != 'ready'
 
-        - name: Fix the host rescan request event (host_rescan_requested) if hosts discovery status is ready.
+        - name: Fetch FlashSystem code level.
+          ibm.storage_virtualize.ibm_svc_info:
+            gather_subset: "system"
+            clustername: "{{ ansible_host }}"
+            username: "{{ ansible_user }}"
+            password: "{{ ansible_password }}"
+            log_path: "{{ logpath }}"
+          register: system_info_out
+
+        - name: Set FlashSystem code level.
+          ansible.builtin.set_fact:
+            flash_code_level: "{{ system_info_out.System.code_level | regex_search('^(\\d+\\.\\d+\\.\\d+\\.\\d+)') }}"
+
+        # From code level 9.1.3.0 onwards the host rescan event is fixed automatically after rescan.
+        - name: Fix the host rescan request event (host_rescan_requested) if hosts discovery status is ready (code level below 9.1.3.0).
           ibm.storage_virtualize.ibm_sv_manage_storage_partition:
             clustername: "{{ ansible_host }}"
             username: "{{ ansible_user }}"
@@ -387,7 +707,91 @@
             migrationaction: fixeventwithchecks
             state: present
             log_path: "{{ logpath }}"
-          when: partition_in_progress_info_output['hosts_discovery_status'] == 'ready'
+          when:
+            - partition_in_progress_info_output['hosts_discovery_status'] == 'ready'
+            - flash_code_level is version('9.1.3.0', '<')
+
+
+        # Update AIX bootlist with target paths during rescan stage
+        - name: AIX Bootlist update after host rescan event is fixed.
+          when:
+            - is_aix_host | default(false) | bool
+            - >-
+              (partition_in_progress_info_output_1.hosts_discovery_status
+              | default(partition_in_progress_info_output.hosts_discovery_status | default(''))) == 'ready'
+          block:
+
+            # Fetch FC target ports from target system
+            - name: Fetch FC target ports for Target system.
+              ibm.storage_virtualize.ibm_svc_info:
+                gather_subset: "targetportfc"
+                clustername: "{{ ansible_host }}"
+                token: "{{ auth.token }}"
+                log_path: "{{ logpath }}"
+              register: targetportfc_tgt
+
+            # Fetch node details from target system
+            - name: Fetch node info for Target system.
+              ibm.storage_virtualize.ibm_svc_info:
+                gather_subset: "node"
+                clustername: "{{ ansible_host }}"
+                token: "{{ auth.token }}"
+                log_path: "{{ logpath }}"
+              register: node_info_tgt
+
+            - name: Initialize empty dictionary for Target system.
+              ansible.builtin.set_fact:
+                targetports_output_tgt: {}
+
+            # Map node ID to name, WWNN, and iscsi_name
+            - name: Build node id to name/WWNN/iscsi_name map.
+              ansible.builtin.set_fact:
+                node_id_map_tgt: >-
+                  {{
+                    dict(
+                      node_info_tgt.Node | map(attribute='id') | zip(
+                        node_info_tgt.Node | map(attribute='name') | zip(
+                          node_info_tgt.Node | map(attribute='WWNN') | zip(
+                            node_info_tgt.Node | map(attribute='iscsi_name')
+                          )
+                        )
+                      )
+                    )
+                  }}
+
+            # Group target WWPNs by node ID
+            - name: Build targetports_output_tgt keyed by owning_node_id with wwpns list.
+              ansible.builtin.set_fact:
+                targetports_output_tgt: >-
+                  {%- set result = targetports_output_tgt.copy() -%}
+                  {%- for port in targetportfc_tgt.TargetPortFC -%}
+                    {%- set nid = port.owning_node_id -%}
+                    {%- if nid in node_id_map_tgt -%}
+                      {%- set node_info = node_id_map_tgt[nid] -%}
+                      {%- set node_name = node_info[0] -%}
+                      {%- set node_wwnn = node_info[1][0] -%}
+                      {%- set iscsi_name = node_info[1][1] -%}
+                      {%- if nid not in result -%}
+                        {%- set _ = result.update({nid: {'name': node_name, 'WWNN': node_wwnn, 'iscsi_name': iscsi_name, 'wwpns': []}}) -%}
+                      {%- endif -%}
+                      {%- set _ = result[nid]['wwpns'].append(port.WWPN | lower) -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {{ result }}
+
+            # Save target ports data for AIX host actions playbook
+            - name: Write extracted data to vmd_output.json for AIX host actions playbook.
+              delegate_to: localhost
+              ansible.builtin.copy:
+                content: "{{ targetports_output_tgt | to_nice_json }}"
+                dest: "{{ file_path }}/vmd_output.json"
+                mode: '0600'
+
+            # Run AIX host actions playbook for rescan stage
+            - name: Call AIX host actions playbook for rescan stage.
+              ansible.builtin.command:
+                cmd: "ansible-playbook aix_host_actions.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} stage=rescan'"
+              changed_when: false
 
 
       ####################################
@@ -399,15 +803,14 @@
       block:
 
         - name: Validate multipath on target system.
-          when: extracted_hosts != [] and min_active_path != 0 and not is_windows_host and not is_esxi_host
+          when: extracted_hosts != {} and min_active_path != 0 and not is_windows_host
           block:
 
             - name: Fetch WWNN for Target system.
               ibm.storage_virtualize.ibm_svc_info:
                 gather_subset: "node"
                 clustername: "{{ ansible_host }}"
-                username: "{{ ansible_user }}"
-                password: "{{ ansible_password }}"
+                token: "{{ auth.token }}"
                 log_path: "{{ logpath }}"
               register: targetportfc_tgt
 
@@ -433,6 +836,113 @@
                   }}
               loop: "{{ targetports_data_tgt }}"
               when: item is not none
+
+            - name: Add NVMe-FC target WWPN mapping to targetports_output_tgt
+              ansible.builtin.set_fact:
+                targetports_output_tgt: >-
+                  {%- set result = targetports_output_tgt.copy() -%}
+                  {%- if nvme_fc_target_ports is defined -%}
+                    {%- for port in nvme_fc_target_ports -%}
+                      {%- for node_id, node_data in result.items() -%}
+                        {%- if port.current_node_id | int == node_id | int -%}
+                          {%- set existing_wwpns = result[node_id].get('WWPNs', []) -%}
+                          {%- set _ = result[node_id].update({'WWPNs': existing_wwpns + [port.WWPN | lower]}) -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                    {%- endfor -%}
+                  {%- endif -%}
+                  {{ result }}
+              when: is_esxi_host and nvme_fc_target_ports is defined
+
+              # ===============================
+              # targetports_output_tgt after NVMe-FC mapping
+              # ===============================
+              #
+              # {
+              #   "1": {
+              #     "WWNN": "50050768120047BB",
+              #     "WWPNs": ["50050768121947bb", "50050768121a47bb"],
+              #     "iscsi_name": "iqn.1986-03.com.ibm:2145.targetcluster.node1",
+              #     "name": "node1"
+              #   },
+              #   "2": {
+              #     "WWNN": "50050768120047BC",
+              #     "WWPNs": ["50050768121947bc"],
+              #     "iscsi_name": "iqn.1986-03.com.ibm:2145.targetcluster.node2",
+              #     "name": "node2"
+              #   }
+              # }
+
+            - name: Add NVMe-TCP target IP mapping to targetports_output_tgt
+              ansible.builtin.set_fact:
+                targetports_output_tgt: >-
+                  {%- set result = targetports_output_tgt.copy() -%}
+                  {%- set tcp_portsets = extracted_hosts.values() | selectattr('type', 'equalto', 'nvme_tcp')
+                        | map(attribute='portset_name') | map('lower') | map('trim') | list -%}
+                  {%- for ip in ip_info_parsed -%}
+                    {%- if ip.node_id | default('') != '' and (ip.portset_name | default('') | lower | trim) in tcp_portsets -%}
+                      {%- for node_id, node_data in result.items() -%}
+                        {%- if ip.node_id | int == node_id | int -%}
+                          {%- set existing_ips = result[node_id].get('IPs', []) -%}
+                          {%- set _ = result[node_id].update({'IPs': existing_ips + [ip.IP_address]}) -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {{ result }}
+              when:
+                - is_esxi_host
+                - ip_info_parsed is defined
+                - extracted_hosts.values() | selectattr('type', 'equalto', 'nvme_tcp') | list | length > 0
+
+              # ===============================
+              # targetports_output_tgt after NVMe-TCP mapping
+              # ===============================
+              #
+              # {
+              #   "1": {
+              #     "IPs": ["192.168.27.123"],
+              #     "WWNN": "50050768120047BB",
+              #     "WWPNs": ["50050768121947bb", "50050768121a47bb"],
+              #     "iscsi_name": "iqn.1986-03.com.ibm:2145.targetcluster.node1",
+              #     "name": "node1"
+              #   },
+              #   "2": {
+              #     "IPs": ["192.168.27.124"],
+              #     "WWNN": "50050768120047BC",
+              #     "WWPNs": ["50050768121947bc"],
+              #     "iscsi_name": "iqn.1986-03.com.ibm:2145.targetcluster.node2",
+              #     "name": "node2"
+              #   }
+              # }
+
+            # Fetch target FC ports (AIX only)
+            - name: Fetch FC target ports for Target system (AIX only).
+              ibm.storage_virtualize.ibm_svc_info:
+                gather_subset: "targetportfc"
+                clustername: "{{ ansible_host }}"
+                token: "{{ auth.token }}"
+                log_path: "{{ logpath }}"
+              register: targetportfc_ports_tgt
+              when: is_aix_host | default(false) | bool
+
+            # Add target WWPNs to targetports_output_tgt for AIX
+            - name: Add wwpns list to each node in targetports_output_tgt (AIX only).
+              ansible.builtin.set_fact:
+                targetports_output_tgt: >-
+                  {%- set result = {} -%}
+                  {%- for nid, node in targetports_output_tgt.items() -%}
+                    {%- set _ = result.update({nid: node | combine({'wwpns': []})}) -%}
+                  {%- endfor -%}
+                  {%- for port in targetportfc_ports_tgt.TargetPortFC | default([]) -%}
+                    {%- for nid in result.keys() -%}
+                      {%- if nid | string == port.owning_node_id | string -%}
+                        {%- set _ = result[nid]['wwpns'].append(port.WWPN | lower) -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endfor -%}
+                  {{ result }}
+              when: is_aix_host | default(false) | bool
 
             - name: Write extracted data to file to send to verify_multipath_devices playbook.
               delegate_to: localhost
@@ -488,10 +998,6 @@
               when: commit_flag and are_all_hosts_in_inventory and single_host_present_flag
               block:
 
-                - name: Set facts for partition name.
-                  ansible.builtin.set_fact:
-                    partition_name: "{{ migrating_partition[0]['name'] }}"
-
                 - name: Run lspartition on flashsystem to source cluster information.
                   ibm.storage_virtualize.ibm_svcinfo_command:
                     clustername: "{{ ansible_host }}"
@@ -509,8 +1015,7 @@
                   ibm.storage_virtualize.ibm_svc_info:
                     gather_subset: "partnership"
                     clustername: "{{ ansible_host }}"
-                    username: "{{ ansible_user }}"
-                    password: "{{ ansible_password }}"
+                    token: "{{ auth.token }}"
                     objectname: "{{ partition_in_progress_info_output['location1_system_id'] }}"
                     log_path: "{{ logpath }}"
                   register: partnership_info
@@ -530,13 +1035,6 @@
                   when: matched_host is defined and matched_host | length != 0
                   block:
 
-                    - name: Setting up source credential
-                      ansible.builtin.set_fact:
-                        source_ansible_host: "{{ hostvars[matched_host]['ansible_host'] }}"
-                        source_ansible_user: "{{ hostvars[matched_host]['ansible_user'] }}"
-                        source_ansible_password: "{{ hostvars[matched_host]['ansible_password'] }}"
-                      delegate_to: "{{ matched_host | default('localhost') }}"
-
                     - name: Setting up source credential safely
                       ansible.builtin.set_fact:
                         source_ansible_host: "{{ hostvars[matched_host | default('')]['ansible_host'] | default('') }}"
@@ -544,11 +1042,19 @@
                         source_ansible_password: "{{ hostvars[matched_host | default('')]['ansible_password'] | default('') }}"
                       when: matched_host is defined and matched_host in hostvars
 
-                    - name: Gather lshost information from flashsystem.
-                      ibm.storage_virtualize.ibm_svc_info:
+                    - name: Fetch auth token for source FlashSystem
+                      ibm.storage_virtualize.ibm_svc_auth:
                         clustername: "{{ source_ansible_host }}"
                         username: "{{ source_ansible_user }}"
                         password: "{{ source_ansible_password }}"
+                        log_path: "{{ logpath }}"
+                      register: source_auth
+                      no_log: true
+
+                    - name: Gather lshost information from flashsystem.
+                      ibm.storage_virtualize.ibm_svc_info:
+                        clustername: "{{ source_ansible_host }}"
+                        token: "{{ source_auth.token }}"
                         log_path: "{{ logpath }}"
                         gather_subset: "host"
                         filtervalue: 'partition_name={{ partition_name }}'
@@ -559,8 +1065,7 @@
                       ibm.storage_virtualize.ibm_svc_info:
                         gather_subset: "host"
                         clustername: "{{ source_ansible_host }}"
-                        username: "{{ source_ansible_user }}"
-                        password: "{{ source_ansible_password }}"
+                        token: "{{ source_auth.token }}"
                         objectname: "{{ item.id }}"
                         log_path: "{{ logpath }}"
                       changed_when: false
@@ -590,6 +1095,28 @@
                       loop: "{{ shared_targetports_output.results }}"
                       when: item.Host is not none and item.Host.nodes[0].iscsi_name is defined
 
+                    - name: Extract relevant NVMe-TCP host data for the identified partition for extracted_hosts_form_source.
+                      ansible.builtin.set_fact:
+                        extracted_hosts_form_source: >-
+                          {{
+                            extracted_hosts_form_source | combine({
+                              item.Host.id | int: {
+                                "inventory_hostname": inventory_hostname,
+                                "name": item.Host.name,
+                                "partition": item.Host.partition_name | default(""),
+                                "nqn": item.Host.nodes[0].nqn | default(""),
+                                "type": "nvme_tcp",
+                                "portset_name": item.Host.portset_name
+                              }
+                            })
+                          }}
+                      loop: "{{ shared_targetports_output.results }}"
+                      when:
+                        - item.Host is not none
+                        - item.Host.protocol | default('') == 'tcpnvme'
+                        - item.Host.nodes | default([]) | length > 0
+                        - item.Host.nodes[0].nqn is defined
+
                     - name: Process extracted host data if not empty.
                       when: extracted_hosts_form_source | length != 0
                       block:
@@ -598,14 +1125,13 @@
                           ibm.storage_virtualize.ibm_svc_info:
                             gather_subset: "portset"
                             clustername: "{{ source_ansible_host }}"
-                            username: "{{ source_ansible_user }}"
-                            password: "{{ source_ansible_password }}"
+                            token: "{{ source_auth.token }}"
                             objectname: "{{ item.value.portset_name }}"
                             log_path: "{{ logpath }}"
                           changed_when: false
                           register: portset_info
                           loop: "{{ extracted_hosts_form_source | dict2items }}"
-                          when: item.value.type == 'iscsi'
+                          when: item.value.type == 'iscsi' or item.value.type == 'nvme_tcp'
 
                         - name: Build host entries for extracted_hosts_form_source
                           ansible.builtin.set_fact:
@@ -645,13 +1171,13 @@
                           ansible.builtin.set_fact:
                             ip_info_parsed: "{{ ip_info.stdout | from_json }}"
 
-                        - name: Add iscsi_ips to extracted_hosts
+                        - name: Add iscsi_ips and nvme_tcp_ips to extracted_hosts
                           ansible.builtin.set_fact:
                             extracted_hosts_form_source: >-
                               {%- set updated_hosts = {} -%}
                               {%- for key, host in extracted_hosts_form_source .items() -%}
                                 {%- set _host = host.copy() -%}
-                                {%- if 'type' in _host and _host['type'] == 'iscsi' and 'portset_name' in _host -%}
+                                {%- if _host['type'] | default('') in ['iscsi', 'nvme_tcp'] and 'portset_name' in _host -%}
                                   {%- set ips = [] -%}
                                   {%- for ip in ip_info_parsed -%}
                                     {%- if 'portset_name' in ip and
@@ -660,13 +1186,13 @@
                                       {%- set _ = ips.append(ip['IP_address']) -%}
                                     {%- endif -%}
                                   {%- endfor -%}
-                                  {%- set _ = _host.update({'iscsi_ips': ips}) -%}
+                                  {%- set _ = _host.update({ (_host['type'] ~ '_ips'): ips }) -%}
                                 {%- endif -%}
                                 {%- set _ = updated_hosts.update({ key: _host }) -%}
                               {%- endfor -%}
                               {{ updated_hosts }}
 
-                        - name: Write extracted_hosts_form_source  information to file.
+                        - name: Write extracted_hosts_form_source information to file.
                           ansible.builtin.copy:
                             content: "{{ extracted_hosts_form_source | to_nice_json }}"
                             dest: "{{ file_path }}/svc_host_obj_list_present_source.json"
@@ -686,8 +1212,7 @@
                 - name: Complete migration (on target system) by running migration action.
                   ibm.storage_virtualize.ibm_sv_manage_storage_partition:
                     clustername: "{{ ansible_host }}"
-                    username: "{{ ansible_user }}"
-                    password: "{{ ansible_password }}"
+                    token: "{{ auth.token }}"
                     name: "{{ partition_name }}"
                     migrationaction: fixeventwithchecks
                     state: present
@@ -697,8 +1222,7 @@
                 - name: Wait for either migration_status = "" to complete the migration
                   ibm.storage_virtualize.ibm_svc_info:
                     clustername: "{{ ansible_host }}"
-                    username: "{{ ansible_user }}"
-                    password: "{{ ansible_password }}"
+                    token: "{{ auth.token }}"
                     gather_subset: partition
                     objectname: "{{ partition_name }}"
                   register: lspartition_out
@@ -714,4 +1238,25 @@
                     - matched_host is defined
                     - matched_host | length > 0
                     - extracted_hosts_form_source is defined
-                    - extracted_hosts_form_source | length > 0
+                    - extracted_hosts_form_source.values() | selectattr('type', 'equalto', 'iscsi') | list | length > 0
+
+                - name: Call nvme_tcp_disconnect playbook to disconnect source NVMe-TCP controllers
+                  ansible.builtin.command:
+                    cmd: "ansible-playbook nvme_tcp_disconnect.yml -i {{ inventory_file }} -e 'file_name={{ file_path }}'"
+                  changed_when: false
+                  when:
+                    - matched_host is defined
+                    - matched_host | length > 0
+                    - extracted_hosts_form_source is defined
+                    - extracted_hosts_form_source.values() | selectattr('type', 'equalto', 'nvme_tcp') | list | length > 0
+
+                # Update AIX bootlist and remove stale source paths after commit
+                - name: AIX Host actions after migration commit event is fixed.
+                  when: is_aix_host | default(false) | bool
+                  block:
+
+                    # Run AIX host actions playbook for commit stage (bootlist update and source path removal)
+                    - name: Call AIX host actions playbook for commit stage.
+                      ansible.builtin.command:
+                        cmd: "ansible-playbook aix_host_actions.yml -i {{ inventory_file }} -e 'file_name={{ file_path }} stage=commit'"
+                      changed_when: false

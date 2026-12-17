@@ -34,7 +34,7 @@ except Exception as err:
     paramiko = None
     PARAMIKO_IMPORT_ERR = err
 
-COLLECTION_VERSION = "3.5.0"
+COLLECTION_VERSION = "3.6.0"
 
 
 class IBMSVCssh(object):

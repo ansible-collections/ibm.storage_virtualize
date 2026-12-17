@@ -121,7 +121,7 @@
         - name: Read FC WWPNs from Esxi host.
           ansible.builtin.shell: |
             set -o pipefail
-            esxcli storage san fc list | grep  'Port Name' |awk '{print $3}' |awk -F':' '{gsub(":", "", $0); print}' "$input_file" | sort -u
+            esxcli storage san fc list | grep  'Port Name' |awk '{print $3}' |awk -F':' '{gsub(":", "", $0); print}' "${input_file}" | sort -u
           register: fc_host_wwpns_output
           changed_when: false
           failed_when: false
@@ -165,6 +165,173 @@
         - name: Print iqn.
           ansible.builtin.debug:
             var: iscsi_host_iqn_output_list
+
+        # The Host NQN is what links this ESXi host to a FlashSystem NVMe host
+        # it is compared with the NQN stored on the FlashSystem host object.
+        #
+        # esxcli nvme info get (sample output)
+        #   Host NQN: nqn.2014-08.com.ibm:nvme:esxi-host01
+        - name: Get ESXi Host NQN for NVMe identification    # noqa: risky-shell-pipe
+          ansible.builtin.shell: |
+            esxcli nvme info get | grep "Host NQN:" | awk '{print $3}'
+          register: esxi_host_nqn_output
+          changed_when: false
+          failed_when: false
+
+        - name: Set Host NQN variable
+          ansible.builtin.set_fact:
+            host_nqn: "{{ esxi_host_nqn_output.stdout | default('') }}"
+
+        - name: Print Host NQN
+          ansible.builtin.debug:
+            var: host_nqn
+
+        # An adapter qualifies only if it is in both lists:
+        #   esxcli storage core adapter list   -> link state "link-up"
+        #   esxcli nvme adapter list           -> transport "FC"
+        # Adapters that are down, or that use another transport, are ignored.
+        - name: Get online FC transport NVMe adapters    # noqa: risky-shell-pipe
+          ansible.builtin.shell: |
+            # Get list of online adapters
+            online_adapters=$(esxcli storage core adapter list | awk 'NR > 2 && $3 == "link-up" {print $1}')
+
+            # Get list of FC transport adapters
+            fc_adapters=$(esxcli nvme adapter list | awk 'NR > 2 && $3 == "FC" {print $1}')
+
+            # Find adapters that are both online and FC
+            for adapter in ${fc_adapters}; do
+              if echo "${online_adapters}" | grep -q "^${adapter}$"; then
+                echo "${adapter}"
+              fi
+            done
+          register: nvme_fc_adapter_output
+          changed_when: false
+          failed_when: false
+
+        - name: Set NVMe-FC adapters
+          ansible.builtin.set_fact:
+            nvme_fc_adapters: "{{ nvme_fc_adapter_output.stdout_lines | default([]) }}"
+
+        - name: Print NVMe-FC adapters (online + FC transport)
+          ansible.builtin.debug:
+            var: nvme_fc_adapters
+
+        # An adapter qualifies only if it is in both lists:
+        #   esxcli storage core adapter list   -> link state "online"
+        #   esxcli nvme adapter list           -> transport "TCP"
+        - name: Get online TCP transport NVMe adapters    # noqa: risky-shell-pipe
+          ansible.builtin.shell: |
+            # Get list of online adapters
+            online_adapters=$(esxcli storage core adapter list | awk 'NR > 2 && $3 == "online" {print $1}')
+
+            # Get list of TCP transport adapters
+            tcp_adapters=$(esxcli nvme adapter list | awk 'NR > 2 && $3 == "TCP" {print $1}')
+
+            # Find adapters that are both online and TCP
+            for adapter in ${tcp_adapters}; do
+              if echo "${online_adapters}" | grep -q "^${adapter}$"; then
+                echo "${adapter}"
+              fi
+            done
+          register: nvme_tcp_adapter_output
+          changed_when: false
+          failed_when: false
+
+        - name: Set NVMe-TCP adapters
+          ansible.builtin.set_fact:
+            nvme_tcp_adapters: "{{ nvme_tcp_adapter_output.stdout_lines | default([]) }}"
+
+        - name: Print NVMe-TCP adapters (online + TCP transport)
+          ansible.builtin.debug:
+            var: nvme_tcp_adapters
+
+    - name: AIX tasks
+      when: system_info.ansible_facts.ansible_system == "AIX"
+      block:
+
+        # Initialize iSCSI IQN list
+        - name: Initialize iscsi_host_iqn_output_list for AIX.
+          ansible.builtin.set_fact:
+            iscsi_host_iqn_output_list: []
+
+        # List all devices on AIX to find iSCSI protocol devices
+        - name: List all devices on AIX to find iSCSI protocol device.
+          ansible.builtin.command: lsdev -C -F name
+          register: aix_all_devices_output
+          changed_when: false
+
+        # Filter iSCSI devices (iscsiN)
+        - name: Filter iSCSI protocol devices (iscsiN).
+          ansible.builtin.set_fact:
+            aix_iscsi_devices: "{{ aix_all_devices_output.stdout_lines | select('match', '^iscsi[0-9]+$') | list }}"
+
+        # Read initiator_name attribute from iSCSI device
+        - name: Get iSCSI initiator name from AIX iSCSI protocol device.
+          ansible.builtin.command: lsattr -El {{ aix_iscsi_devices[0] }} -a initiator_name -F value
+          register: aix_iscsi_iqn_output
+          changed_when: false
+          failed_when: false
+          when: aix_iscsi_devices | length > 0
+
+        # Store trimmed iSCSI initiator name
+        - name: Store iSCSI initiator name.
+          ansible.builtin.set_fact:
+            iscsi_host_iqn_output_list: "{{ aix_iscsi_iqn_output.stdout_lines | map('trim') | select | list }}"
+          when:
+            - aix_iscsi_devices | length > 0
+            - aix_iscsi_iqn_output.rc == 0
+
+        - name: Print iSCSI IQN.
+          ansible.builtin.debug:
+            var: iscsi_host_iqn_output_list
+
+        # List available adapter devices
+        - name: List all available adapters on AIX.
+          ansible.builtin.command: lsdev -Cc adapter -S a -F name
+          register: aix_adapters_output
+          changed_when: false
+
+        # Filter FC adapters (fcs*)
+        - name: Filter FC adapters (fcs*).
+          ansible.builtin.set_fact:
+            aix_fc_adapters: "{{ aix_adapters_output.stdout_lines | select('match', '^fcs') | list }}"
+
+        # Query FC adapter statistics via fcstat
+        - name: Run fcstat for each FC adapter.
+          ibm.power_aix.fcstat:
+            device_name: "{{ item }}"
+            concatenated_output: false
+          register: fcstat_results
+          loop: "{{ aix_fc_adapters }}"
+          changed_when: false
+          failed_when: false
+
+        # Extract WWPNs from Link Up FC adapters
+        - name: Extract WWPNs from fcstat output (Link Up adapters only).
+          ansible.builtin.set_fact:
+            fc_host_wwpns: >-
+              {{
+                fc_host_wwpns | default([]) +
+                (item.stdout_lines
+                  | select('search', 'World Wide Port Name:')
+                  | map('regex_replace', '.*World Wide Port Name:\s+0[xX]', '')
+                  | map('trim')
+                  | map('upper')
+                  | list)
+              }}
+          loop: "{{ fcstat_results.results }}"
+          when:
+            - item.stdout is defined
+            - "'Link Up' in item.stdout"
+
+        # Set default empty list for FC WWPNs if not defined
+        - name: Ensure fc_host_wwpns fact is defined.
+          ansible.builtin.set_fact:
+            fc_host_wwpns: "{{ fc_host_wwpns | default([]) }}"
+
+        - name: Print WWPN.
+          ansible.builtin.debug:
+            var: fc_host_wwpns
 
 - name: Load Output from File on Localhost
   hosts: localhost
@@ -240,6 +407,75 @@
         - "(item.value.iscsi_name | intersect(iscsi_host_iqn_output_list) | length) > 0"
         - item.value.type == 'iscsi'
         - iscsi_host_iqn_output_list is defined
+
+    - name: Map inventory_hostname with flash_systems host name based on Host NQN for NVMe-FC
+      ansible.builtin.set_fact:
+        matched_hosts: >-
+          {{
+            matched_hosts + [{
+              'inventory_hostname': inventory_hostname,
+              'nvme_host_name': item.value.name,
+              'host_type': system_info.ansible_facts.ansible_system,
+              'connection': item.value.type,
+              'nvme_fc_adapters': nvme_fc_adapters,
+              'nvme_fc_target_port_map': item.value.nvme_fc_target_port_map if 'nvme_fc_target_port_map' in item.value else {}
+              }]
+          }}
+      loop: "{{ vmd_output | dict2items }}"
+      when:
+        - host_nqn | default('') | length > 0
+        - item.value.type == 'nvme_fc'
+        - item.value.nqn == host_nqn
+
+    - name: Map inventory_hostname with flash_systems host name based on Host NQN for NVMe-TCP
+      ansible.builtin.set_fact:
+        matched_hosts: >-
+          {{
+            matched_hosts + [{
+              'inventory_hostname': inventory_hostname,
+              'nvme_host_name': item.value.name,
+              'host_type': system_info.ansible_facts.ansible_system,
+              'connection': item.value.type,
+              'nvme_tcp_adapters': nvme_tcp_adapters,
+              'nvme_tcp_ips': item.value.nvme_tcp_ips if 'nvme_tcp_ips' in item.value else []
+              }]
+          }}
+      loop: "{{ vmd_output | dict2items }}"
+      when:
+        - host_nqn | default('') | length > 0
+        - item.value.type == 'nvme_tcp'
+        - item.value.nqn == host_nqn
+
+        # ===============================
+        # matched_hosts
+        # ===============================
+        #
+        # NVMe-FC host:
+        # [
+        #   {
+        #     "connection": "nvme_fc",
+        #     "host_type": "VMkernel",
+        #     "inventory_hostname": "esxi1",
+        #     "nvme_fc_adapters": ["vmhba66"],
+        #     "nvme_fc_target_port_map": {
+        #       "0x50050768120047BB": ["0x50050768121947BB", "0x50050768121A47BB"],
+        #       "0x50050768120047BC": ["0x50050768121947BC"]
+        #     },
+        #     "nvme_host_name": "fc-nvmehost1"
+        #   }
+        # ]
+        #
+        # NVMe-TCP host:
+        # [
+        #   {
+        #     "connection": "nvme_tcp",
+        #     "host_type": "VMkernel",
+        #     "inventory_hostname": "esxi1",
+        #     "nvme_host_name": "tcp-nvmehost1",
+        #     "nvme_tcp_adapters": ["vmhba69"],
+        #     "nvme_tcp_ips": ["192.168.27.x", "192.168.27.x"]
+        #   }
+        # ]
 
     - name: Print Filter matched hosts.
       ansible.builtin.debug:

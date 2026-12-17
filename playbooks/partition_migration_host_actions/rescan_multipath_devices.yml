@@ -71,6 +71,19 @@
             msg:
               - "{{ new_disks }}"
 
+    - name: AIX tasks
+      when: system_info.ansible_facts.ansible_system == "AIX"
+      block:
+        - name: Rescan devices and multipath on AIX
+          ibm.power_aix.devices:
+            device: all
+            state: available
+          register: aix_rescan
+
+        - name: Display rescan result on AIX
+          ansible.builtin.debug:
+            msg: "{{ aix_rescan.msg }}"
+
     - name: Other OS tasks
       when: system_info.ansible_facts.ansible_system == "Other OS"
       block:
